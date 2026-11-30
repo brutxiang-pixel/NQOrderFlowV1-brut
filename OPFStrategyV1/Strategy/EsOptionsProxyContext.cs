@@ -215,13 +215,20 @@ public sealed partial class OpeningPullbackFailureStrategy
             State(EsOptionsProxySnapshot.Unavailable("loadingRithmicSeries"));
             var series = await provider.GetOptionSeriesAsync(token).WaitAsync(token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
-            var selected = series.Where(x => x.Expiration.Date >= OptionsProxyExpiry.ExchangeDate(DateTime.UtcNow)).OrderBy(x => x.Expiration).FirstOrDefault();
-            if (selected.Equals(default(OptionSeries))) { State(EsOptionsProxySnapshot.Unavailable("noFutureSeries")); return; }
+            var exchangeDate = OptionsProxyExpiry.ExchangeDate(DateTime.UtcNow);
+            var chain = Array.Empty<Security>();
             State(EsOptionsProxySnapshot.Unavailable("loadingChain"));
             phase = "getRithmicChain";
-            var chain = (await provider.GetOptionsAsync(selected, token).WaitAsync(token).ConfigureAwait(false))
-                .Where(IsEsOrSpxOption).Where(x => x.StrikePrice is > 0 && x.OptionType is not null).ToArray();
-            token.ThrowIfCancellationRequested();
+            foreach (var candidate in series.Where(x => x.Expiration.Date >= exchangeDate).OrderBy(x => x.Expiration))
+            {
+                var contracts = await provider.GetOptionsAsync(candidate, token).WaitAsync(token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                var now = DateTime.UtcNow;
+                chain = contracts.Where(IsEsOrSpxOption).Where(x => x.StrikePrice is > 0 && x.OptionType is not null &&
+                    OptionsProxyExpiry.ToUtc(x.Expiration, x.Code ?? "") > now).ToArray();
+                if (chain.Length > 0) break;
+            }
+            if (chain.Length == 0) { State(EsOptionsProxySnapshot.Unavailable("noUnexpiredEsOptionChain")); return; }
             var route = routes.FirstOrDefault(x => x.Key.IsConnected && chain.Length > 0 &&
                 chain.All(option => ReferenceEquals(option.UnderlyingSecurity, x.Value)));
             if (chain.Length > 0 && route.Key is null)
@@ -235,7 +242,6 @@ public sealed partial class OpeningPullbackFailureStrategy
             var options = reference.HasValue
                 ? chain.OrderBy(x => Math.Abs(x.StrikePrice!.Value - reference.Value)).Take(240).ToArray()
                 : chain.Take(240).ToArray();
-            if (options.Length == 0) { State(EsOptionsProxySnapshot.Unavailable("providerReturnedNoEsSpxOptions")); return; }
             foreach (var option in options)
             {
                 token.ThrowIfCancellationRequested();
@@ -273,7 +279,7 @@ public sealed partial class OpeningPullbackFailureStrategy
                     return;
                 }
                 phase = "recalculateRithmicModel";
-                RecalculateEsOptionsProxy(selected.Expiration);
+                RecalculateEsOptionsProxy(_esOptionsProxyOptions.Min(x => x.Expiration));
             }
         }
         catch (OperationCanceledException)

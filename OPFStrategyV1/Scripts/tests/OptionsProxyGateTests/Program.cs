@@ -160,6 +160,9 @@ Check(expiry <= now.AddHours(6), "expired 0DTE is rejected at cutoff");
 Check(OptionsProxyExpiry.ToUtc(new DateTime(2026, 12, 7), "E1AZ6 P7800").Hour == 21, "winter DST handled");
 Check(OptionsProxyExpiry.ToUtc(new DateTime(2026, 11, 27), "EW4X6 P7800").Hour == 18, "Thanksgiving early close");
 Check(OptionsProxyExpiry.ToUtc(new DateTime(2026, 10, 12), "ESZ6 C7880").Hour == 0, "unknown quarterly expiry not extended");
+var monthEnd = OptionsProxyExpiry.ToUtc(new DateTime(2026, 11, 30), "EWX6 P7370");
+Check(monthEnd == new DateTime(2026, 11, 30, 21, 0, 0, DateTimeKind.Utc) &&
+    monthEnd > new DateTime(2026, 11, 30, 9, 17, 0, DateTimeKind.Utc), "month-end Rithmic chain stays live until Chicago close");
 var explicitUtc = new DateTime(2026, 10, 12, 18, 15, 0, DateTimeKind.Utc);
 Check(OptionsProxyExpiry.ToUtc(explicitUtc, "E2AV6 C7880") == explicitUtc, "explicit expiry preserved");
 Check(OptionsProxyExpiry.ExchangeDate(new DateTime(2026, 10, 13, 1, 0, 0, DateTimeKind.Utc)) == new DateTime(2026, 10, 12), "series date uses exchange calendar");
