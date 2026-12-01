@@ -396,6 +396,7 @@ public sealed partial class OpeningPullbackFailureStrategy
         }
         var concentrations = exposures.GroupBy(x => x.Option.StrikePrice!.Value)
             .Select(g => (Strike: g.Key, Exposure: g.Sum(x => x.Exposure))).OrderByDescending(x => x.Exposure).ToArray();
+        var totalConcentrationExposure = concentrations.Sum(x => x.Exposure);
         var coverage = (decimal)exposures.Count / Math.Max(_esOptionsProxyOptions.Count, 1);
         var now = DateTime.UtcNow;
         while (_esOptionsPriceHistory.Count > 1 && now - _esOptionsPriceHistory.Peek().Time > TimeSpan.FromSeconds(315))
@@ -435,7 +436,8 @@ public sealed partial class OpeningPullbackFailureStrategy
             ExpectedMoveAnchor = _esExpectedMoveAnchor,
             ExpectedMoveAtAnchor = _esExpectedMoveAtAnchor,
             GammaConcentrationStrike = concentrations[0].Strike,
-            GammaConcentrationShare = (decimal)(concentrations[0].Exposure / concentrations.Sum(x => x.Exposure))
+            GammaConcentrationShare = (decimal)(concentrations[0].Exposure / totalConcentrationExposure),
+            GammaConcentrationTotalExposure = double.IsFinite(totalConcentrationExposure) ? totalConcentrationExposure : null
         });
     }
 

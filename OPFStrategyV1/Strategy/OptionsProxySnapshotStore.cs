@@ -33,6 +33,7 @@ internal sealed record EsOptionsProxySnapshot(string Status, string Source, stri
     public decimal? ExpectedMoveAtAnchor { get; init; }
     public decimal? GammaConcentrationStrike { get; init; }
     public decimal GammaConcentrationShare { get; init; }
+    public double? GammaConcentrationTotalExposure { get; init; }
     public static EsOptionsProxySnapshot Unavailable(string detail) => new("Unavailable", "IOptionsDataProvider", "-", DateTime.UtcNow, null, null, null, null, null, null, 0m, "Unknown", 0m, "None", detail);
 }
 

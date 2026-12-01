@@ -180,6 +180,9 @@ public sealed partial class OpeningPullbackFailureStrategy
             {
                 _researchLogger?.AppendInfo(_snapshot!.SnapshotId, candle.Bar, candle.Time,
                     $"ES_CROSS_MARKET_REJECT product={Security?.Code ?? "-"} path={path} side={side} reason={gate} captured={context.CapturedAtUtc:O} optionQuotes={context.OptionQuotesObservedAtUtc:O} underlying={context.UnderlyingObservedAtUtc:O} coverage={context.Coverage:0.000} local={context.LocalQuoteCoverage:0.000} call={context.CallQuoteCoverage:0.000} put={context.PutQuoteCoverage:0.000}");
+                CaptureV5PathAudit($"{path}-{side}-{candle.Bar:000000}-{reason}", path, side, candle,
+                    "OptionsRejected", gate, context: context, decisionUtc: decisionUtc,
+                    structurePrice: trigger is decimal.MinValue or decimal.MaxValue ? null : trigger, stage: "EsPreflight", intraday: intraday);
                 _researchLogger?.AppendValidationPacket(_snapshot!.SnapshotId, "options",
                     new OptionsGatePacket(_snapshot.SnapshotId, $"{path}-{side}-{candle.Bar:000000}-{reason}", Security?.Code ?? "-",
                         path, decisionUtc, side == TradeSide.Long, candle, gateRisk, context, gate));
@@ -267,6 +270,11 @@ public sealed partial class OpeningPullbackFailureStrategy
             score,
             score,
             eventEvidence.ToArray());
+        if (_reactionAuditKeys.Add($"V5_ES_CANDIDATE|{intraday}|{path}|{signal.SignalId}|{candle.Bar}"))
+            CaptureV5PathAudit(signal.SignalId, path, side, candle, "Candidate", reason, stop, risk,
+                context: context, decisionUtc: decisionUtc,
+                structurePrice: trigger is decimal.MinValue or decimal.MaxValue ? null : trigger,
+                physicalEvent: $"{eventPath}|{physical}", stage: "EsCandidate", intraday: intraday);
         if (intraday)
         {
             if (!_esReactionPlans.TryGetValue(signal.SignalId, out var plan))

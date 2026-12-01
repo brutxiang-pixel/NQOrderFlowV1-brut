@@ -3056,6 +3056,8 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         bool allowDelayedExpansion = true,
         bool submitReplayExecution = true)
     {
+        CaptureV5PathAudit(signal.SignalId, researchPath, signal.Side, entryCandle,
+            "Tracked", string.Empty, stop, risk, stage: "ResearchTracker");
         var entry = entryCandle.Close;
         var reward = EstimateReward(signal, researchPath, entry, risk);
         var estimatedRr = reward.Points <= 0m ? 0m : Math.Round(reward.Points / risk, 4);
@@ -4111,6 +4113,8 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         var reward = EstimateActualExecutionReward(signal, researchPath, entry, risk);
         var estimatedRr = reward.Points <= 0m || risk <= 0m ? 0m : Math.Round(reward.Points / risk, 4);
 
+        CaptureV5PathAudit(signal.SignalId, researchPath, signal.Side, entryCandle,
+            decision, reason, stop, risk, tradeId);
         CaptureDecisionInput(signal, entryCandle, researchPath, stop, risk, decision, reason, tradeId);
         BufferKnnShadowInput(signal, entryCandle, decision, researchPath, risk, estimatedRr, tradeId);
 

@@ -5,6 +5,59 @@ namespace OPFStrategyV1.Strategy;
 
 public sealed partial class OpeningPullbackFailureStrategy
 {
+    private void CaptureV5PathAudit(string signalId, string path, TradeSide side, OpfCandle candle,
+        string decision, string reason, decimal? stop = null, decimal? risk = null, string? tradeId = null,
+        EsOptionsProxySnapshot? context = null, DateTime? decisionUtc = null, decimal? structurePrice = null,
+        string? physicalEvent = null, string stage = "ExecutionDecision", bool? intraday = null)
+    {
+        if (_snapshot is null || _researchLogger is null || path is not
+            ("BreakawayFvg_Qualified" or "ESResponseAlignedBreakout" or "FailureReverse_RetestFailed" or
+             "CrossMarketIcebergOrderFlowReaction" or "ESWallRejectionReversal" or "ESExpectedMoveExpansion" or
+             "ESGammaConcentrationResponse" or IntradayEntryPolicy.IcebergAbsorptionScalpPath)) return;
+
+        try
+        {
+            var historical = IsHistoricalOptionsContext(candle.Time);
+            var observedAt = decisionUtc ?? (historical ? DateTime.SpecifyKind(candle.Time, DateTimeKind.Utc) : DateTime.UtcNow);
+            if (context is null && !historical)
+                lock (_esOptionsProxySync) context = _esOptionsProxy;
+            if (context?.CapturedAtUtc > observedAt || context?.UnderlyingObservedAtUtc > observedAt ||
+                context?.OptionQuotesObservedAtUtc > observedAt) context = null;
+
+            var eastern = ToEasternTime(candle.Time);
+            var tradingDay = GlobexTradingDayKey(candle.Time);
+            var product = _snapshot.InstrumentProfile.Instrument;
+            var nearestZone = _significantZones.Values.Where(SignificantZoneRanker.IsEligible)
+                .Select(x => (decimal?)SignificantZoneRanker.Distance(x, candle.Close)).Min();
+            var modeled = context?.Status == "ModelReady";
+            var esPrice = context?.UnderlyingPrice;
+            var expansion = modeled && context?.HasAnchorFor(OptionsProxyExpiry.ExchangeDate(observedAt), observedAt) == true
+                ? Math.Abs(esPrice.GetValueOrDefault() - context.ExpectedMoveAnchor!.Value) / context.ExpectedMoveAtAnchor!.Value
+                : (decimal?)null;
+            if (!esPrice.HasValue) expansion = null;
+            _researchLogger.AppendValidationPacket(_snapshot.SnapshotId, "path_reduction_v5", new
+            {
+                Schema = 1, SignalId = signalId, Path = path, Side = side.ToString(), Product = Security?.Code,
+                Time = candle.Time, ObservedAtUtc = observedAt, candle.Bar, Historical = historical,
+                TradingDay = tradingDay, EasternDate = eastern.Date, EasternFiveMinuteWindow = eastern.Hour * 12 + eastern.Minute / 5,
+                ProductGroup = product is "NQ" or "MNQ" ? "NQ" : product,
+                Stage = stage, Intraday = intraday, PhysicalEvent = physicalEvent, Decision = decision, Reason = reason, TradeId = tradeId,
+                ObservedPrice = candle.Close, TickSize = _snapshot.InstrumentProfile.TickSize,
+                StructurePrice = structurePrice, Stop = stop, Risk = risk,
+                DailyRealizedNetPnlSign = !historical && _liveAccountPnlDate == tradingDay ? Math.Sign(_liveAccountDailyNetPnlDollars) : (int?)null,
+                NearestSignificantZoneDistance = nearestZone, OptionsStatus = context?.Status, OptionsCapturedAtUtc = context?.CapturedAtUtc,
+                EsUnderlyingPrice = esPrice, ExpectedMoveProxy = modeled ? context?.ExpectedMoveProxy : null,
+                GammaConcentrationShare = modeled ? context?.GammaConcentrationShare : null,
+                GammaConcentrationTotalExposure = modeled ? context?.GammaConcentrationTotalExposure : null,
+                GammaConcentrationDistanceEsPoints = modeled && esPrice.HasValue && context?.GammaConcentrationStrike is { } gamma
+                    ? Math.Abs(esPrice.Value - gamma) : (decimal?)null,
+                ExpectedMoveExpansion = expansion
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException or OverflowException)
+        { LogLiveReadinessInfo($"PATH_REDUCTION_V5_CAPTURE_FAILED {ex.GetType().Name}"); }
+    }
+
     private readonly List<PathOpportunity> _pathOpportunities = new();
     private readonly HashSet<string> _pathOpportunityKeys = new();
     private readonly List<object> _pathOpportunityPackets = new();
