@@ -6,6 +6,8 @@
     <Nullable>enable</Nullable>
     <UseWindowsForms>true</UseWindowsForms>
     <ATASPlatformDir>$(MSBuildProgramFiles32)\ATAS Platform</ATASPlatformDir>
+    <Version>2.29.0</Version>
+    <FileVersion>2.29.0.0</FileVersion>
     <NoWarn>$(NoWarn);MSB3277</NoWarn>
   </PropertyGroup>
 
