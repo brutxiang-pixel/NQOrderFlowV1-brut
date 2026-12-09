@@ -88,7 +88,7 @@ public sealed class TrappedZone
     /// <summary>带上沿（点）= TzBandLow + TzBandWidthPoints。</summary>
     public decimal TzBandHigh { get; internal set; }
 
-    /// <summary>带宽（点），2–6。</summary>
+    /// <summary>带宽（点），3–6（2.31 起下限 3，首日实证 2 点窗过碎）。</summary>
     public decimal TzBandWidthPoints { get; internal set; }
 
     /// <summary>首次达标候选时点（M5 bar 收盘时间）。对照带取其生成（真实区成立）时点。</summary>
@@ -113,17 +113,28 @@ public sealed class TrappedZone
     /// <summary>Ask − Bid（规格 §3.3）。</summary>
     public decimal TzNetDelta { get; internal set; }
 
-    /// <summary>|NetDelta| / (Ask + Bid)，分母只用 Ask+Bid，unknown 不进分母（规格 §3.3）。</summary>
+    /// <summary>
+    /// 后段口径主导强度（2.31）：带内最近 50% 成交量（Ask+Bid 口径，按 M5 桶
+    /// 自新向旧累积至达全程 Ask+Bid 的 50%，跨界桶整桶计入）的
+    /// |Ask−Bid| / (Ask+Bid)。首日实证全程口径中位仅 4.8%（双向换手稀释），
+    /// 故成立判定改用后段口径；全程口径保留在 TzDeltaRatioFull 供对照。
+    /// </summary>
     public decimal TzDeltaRatio { get; internal set; }
+
+    /// <summary>全程口径 |NetDelta| / (Ask + Bid)（2.30 口径，保留对照）。</summary>
+    public decimal TzDeltaRatioFull { get; internal set; }
+
+    /// <summary>后段（最近 50% 量）净 delta Ask−Bid，成立方向判定用此符号。</summary>
+    public decimal TzNetDeltaLate { get; internal set; }
 
     /// <summary>UnknownVolume / BandVolume，评估方向分类质量用。</summary>
     public decimal TzUnknownShare { get; internal set; }
 
-    /// <summary>带平均 bin 量 / 当日 90 分位 bin 量。</summary>
+    /// <summary>带平均 bin 量 / 当日 92 分位 bin 量（2.31 起 92 分位）。</summary>
     public decimal TzDensityRatio { get; internal set; }
 
-    /// <summary>判定 bar 的 90 分位分母原值。</summary>
-    public decimal TzP90BinVolume { get; internal set; }
+    /// <summary>判定 bar 的 92 分位分母原值（2.31 起，2.30 为 90 分位）。</summary>
+    public decimal TzP92BinVolume { get; internal set; }
 
     /// <summary>强度分级：DensityRatio ≥ 1.5 为 A，否则 B（规格 §4.5，仅记录分层）。</summary>
     public string TzGrade { get; internal set; } = string.Empty;
@@ -237,15 +248,16 @@ public sealed class TrappedZoneEngine
 {
     // ---- 规格初始口径常数（§4 / 附录 B） ----
     private const int MinValidBins = 30;              // 有效 bin < 30 不生成候选
-    private const int MinBandWidth = 2;               // 滑动窗宽 2–6 点
+    private const int MinBandWidth = 3;               // 滑动窗宽 3–6 点（2.31：首日 94% 为 2 点过碎）
     private const int MaxBandWidth = 6;
     private const double FormationMinMinutes = 10.0;  // 形成时长 ≥ 10 分钟
     private const int FormationMinM5Bars = 3;         // 成交分布于 ≥ 3 根不同 M5 bar
     private const decimal MinBandVolumeShare = 0.01m; // 带量 ≥ 当日已成交总量 1%
     private const decimal ControlOverlapLimit = 0.5m; // 对照带与已成立区重叠率上限（规格 §6：>50% 排除）
-    private const decimal DepartureBandWidths = 1.5m; // 离开 ≥ max(1.5 带宽, 1.0 ATR14)
-    private const decimal DepartureAtrMultiple = 1.0m;
-    private const decimal MinDeltaRatio = 0.15m;      // 主导强度 ≥ 15%
+    private const decimal DepartureBandWidths = 1.5m; // 离开 ≥ max(1.5 带宽, 0.35 ATR14)
+    private const decimal DepartureAtrMultiple = 0.35m; // 2.31：1.0×ATR 首日达 30–45 点过严
+    private const decimal MinDeltaRatio = 0.08m;      // 后段主导强度 ≥ 8%（2.31：全程 15% 仅 5% 达标）
+    private const decimal LateDeltaVolumeShare = 0.5m; // 后段口径取带内最近 50% 成交量
     private const decimal GradeADensity = 1.5m;       // DensityRatio ≥ 1.5 为 A 级
     private const int MaxRetests = 3;                 // 回测 ≥ 3 次 Exhausted
     private const int ReactionWindowBars = 12;        // 回区反应统计窗：入区后 12 根 M5
@@ -263,6 +275,12 @@ public sealed class TrappedZoneEngine
 
         /// <summary>该 bin 有成交的不同 M5 bar 起点集合（形成跨 bar 数口径）。</summary>
         public readonly HashSet<DateTime> M5Bars = new();
+
+        /// <summary>
+        /// 按 M5 桶的 Ask/Bid 量（[0]=Ask, [1]=Bid），供后段 delta 口径
+        /// （最近 50% 量）计算；session 保留窗丢弃时随 bin 一并释放。
+        /// </summary>
+        public readonly Dictionary<DateTime, decimal[]> Buckets = new();
     }
 
     private sealed class SessionState
@@ -319,6 +337,9 @@ public sealed class TrappedZoneEngine
             default: bin.UnknownVolume += volume; break;
         }
         TouchBin(bin, time);
+        AddToBucket(bin, time,
+            direction == TzTradeDirection.Ask ? volume : 0m,
+            direction == TzTradeDirection.Bid ? volume : 0m);
         bin.TradeCount += 1;
         session.TotalVolume += volume;
     }
@@ -351,6 +372,7 @@ public sealed class TrappedZoneEngine
         bin.BidVolume += bidVolume;
         bin.UnknownVolume += unknownVolume;
         TouchBin(bin, barTime);
+        AddToBucket(bin, barTime, askVolume, bidVolume);
         bin.TradeCount += ticks;
         session.TotalVolume += effectiveVolume;
     }
@@ -619,8 +641,8 @@ public sealed class TrappedZoneEngine
         if (nonzeroBins.Count < MinValidBins)
             return; // 开盘初期样本不足，本 bar 不生成候选
 
-        decimal p90 = Percentile90(nonzeroBins.Select(kv => kv.Value.Volume));
-        if (p90 <= 0m)
+        decimal p92 = Percentile92(nonzeroBins.Select(kv => kv.Value.Volume));
+        if (p92 <= 0m)
             return;
 
         decimal minBin = nonzeroBins.Min(kv => kv.Key);
@@ -659,7 +681,7 @@ public sealed class TrappedZoneEngine
                 }
 
                 decimal avgBinVolume = bandVolume / width;
-                if (avgBinVolume < p90)
+                if (avgBinVolume < p92)
                     continue;
                 if (bandVolume < minBandVolume)
                     continue;
@@ -669,7 +691,7 @@ public sealed class TrappedZoneEngine
                 if (m5Bars.Count < FormationMinM5Bars)
                     continue;
 
-                qualifying.Add(new CandidateWindow(start, width, bandVolume, avgBinVolume / p90));
+                qualifying.Add(new CandidateWindow(start, width, bandVolume, avgBinVolume / p92));
             }
         }
 
@@ -703,7 +725,7 @@ public sealed class TrappedZoneEngine
                 z.TzBandLow == low && z.TzBandHigh == high);
             if (sameBand is not null)
             {
-                RefreshBandStats(sameBand, session, p90, bar);
+                RefreshBandStats(sameBand, session, p92, bar);
                 continue;
             }
 
@@ -738,7 +760,7 @@ public sealed class TrappedZoneEngine
                 TzBackfillFidelity = fidelity,
                 ApproachSide = bar.Close < low ? -1 : bar.Close > high ? 1 : 0,
             };
-            RefreshBandStats(zone, session, p90, bar);
+            RefreshBandStats(zone, session, p92, bar);
             _zones.Add(zone);
             events.Add(MakeEvent(zone, "CandidateCreated", bar, null, 0m, false, 0));
         }
@@ -752,8 +774,8 @@ public sealed class TrappedZoneEngine
             return;
 
         // 带内量为 session 累计至判定 bar（规格 §4.2 初始口径），每 bar 刷新分量。
-        decimal p90 = CurrentP90(session);
-        RefreshBandStats(zone, session, p90, bar);
+        decimal p92 = CurrentP92(session);
+        RefreshBandStats(zone, session, p92, bar);
 
         decimal close = bar.Close;
 
@@ -769,20 +791,20 @@ public sealed class TrappedZoneEngine
         if (zone.ApproachSide == 0)
             zone.ApproachSide = close < zone.TzBandLow ? -1 : close > zone.TzBandHigh ? 1 : 0;
 
-        // 套牢确认三条件：离开距离、方向与带内主导 delta 相反、主导强度 ≥ 15%。
-        if (zone.TzDeltaRatio < MinDeltaRatio || zone.TzNetDelta == 0m)
+        // 套牢确认三条件：离开距离、方向与带内后段主导 delta 相反、后段主导强度 ≥ 8%（2.31）。
+        if (zone.TzDeltaRatio < MinDeltaRatio || zone.TzNetDeltaLate == 0m)
             return;
 
         TzKind kind;
         decimal departure;
-        if (zone.TzNetDelta > 0m && close < zone.TzBandLow)
+        if (zone.TzNetDeltaLate > 0m && close < zone.TzBandLow)
         {
-            kind = TzKind.Resistance; // 主动买入主导、价格向下离开
+            kind = TzKind.Resistance; // 后段主动买入主导、价格向下离开
             departure = zone.TzBandLow - close;
         }
-        else if (zone.TzNetDelta < 0m && close > zone.TzBandHigh)
+        else if (zone.TzNetDeltaLate < 0m && close > zone.TzBandHigh)
         {
-            kind = TzKind.Support; // 主动卖出主导、价格向上离开
+            kind = TzKind.Support; // 后段主动卖出主导、价格向上离开
             departure = close - zone.TzBandHigh;
         }
         else
@@ -805,7 +827,7 @@ public sealed class TrappedZoneEngine
         events.Add(MakeEvent(zone, "Established", bar, null, 0m, false, 0));
 
         // 成立时同步生成随机对照带（规格 §6），按同一生命周期记录。
-        TrappedZone? control = TryCreateControl(zone, session, p90, bar);
+        TrappedZone? control = TryCreateControl(zone, session, p92, bar);
         if (control is not null)
         {
             _zones.Add(control);
@@ -819,9 +841,9 @@ public sealed class TrappedZoneEngine
     /// 同 session、同带宽、同侧、距成立收盘价距离偏差 ≤ 20% 的整数点对齐带中，
     /// 以确定性种子（区 ID 哈希，含 symbol/session 上下文防跨 session 同 ID 撞种子）
     /// 随机取一带。排除与任一已成立真实区（及活跃对照带）重叠 &gt; 50% 者，
-    /// 排除带平均 bin 量 ≥ 90 分位的密集带。无合格带时不生成对照（不放宽匹配条件）。
+    /// 排除带平均 bin 量 ≥ 92 分位的密集带。无合格带时不生成对照（不放宽匹配条件）。
     /// </summary>
-    private TrappedZone? TryCreateControl(TrappedZone real, SessionState session, decimal p90, TzBarInput bar)
+    private TrappedZone? TryCreateControl(TrappedZone real, SessionState session, decimal p92, TzBarInput bar)
     {
         decimal width = real.TzBandWidthPoints;
         decimal distance = real.TzDeparturePoints;
@@ -862,8 +884,8 @@ public sealed class TrappedZoneEngine
             if (overlapsEstablished)
                 continue;
 
-            // 密集带排除：带平均 bin 量 ≥ 当日 90 分位者不作对照（须为非密集带）。
-            if (p90 > 0m && BandVolume(session, low, width) / width >= p90)
+            // 密集带排除：带平均 bin 量 ≥ 当日 92 分位者不作对照（须为非密集带）。
+            if (p92 > 0m && BandVolume(session, low, width) / width >= p92)
                 continue;
 
             eligible.Add(low);
@@ -900,7 +922,7 @@ public sealed class TrappedZoneEngine
             TzOrigin = real.TzOrigin,
             TzBackfillFidelity = real.TzBackfillFidelity,
         };
-        RefreshBandStats(control, session, p90, bar);
+        RefreshBandStats(control, session, p92, bar);
         SetDeparture(control, chosenDistance, bar.Atr14);
         return control;
     }
@@ -911,7 +933,7 @@ public sealed class TrappedZoneEngine
     /// 按 session 累计口径刷新带分量（量、方向量、delta、密度、等级、暂定离开距离）。
     /// 只作用于 Candidate 与刚生成的对照带；成立区调用前已冻结，不再刷新。
     /// </summary>
-    private static void RefreshBandStats(TrappedZone zone, SessionState session, decimal p90, TzBarInput bar)
+    private static void RefreshBandStats(TrappedZone zone, SessionState session, decimal p92, TzBarInput bar)
     {
         decimal volume = 0m, ask = 0m, bid = 0m, unknown = 0m;
         for (decimal p = zone.TzBandLow; p < zone.TzBandHigh; p += 1m)
@@ -930,22 +952,59 @@ public sealed class TrappedZoneEngine
         zone.TzBandUnknownVolume = unknown;
         zone.TzNetDelta = ask - bid;
         decimal deltaDenominator = ask + bid;
-        zone.TzDeltaRatio = deltaDenominator > 0m ? Math.Abs(zone.TzNetDelta) / deltaDenominator : 0m;
+        zone.TzDeltaRatioFull = deltaDenominator > 0m ? Math.Abs(zone.TzNetDelta) / deltaDenominator : 0m;
+
+        // 后段口径（2.31）：带内各 bin 的 M5 桶 Ask/Bid 按桶时刻聚合，
+        // 自新向旧累积至达全程 Ask+Bid 的 50%（跨界桶整桶计入），
+        // 该切片的净 delta 与占比即 TzNetDeltaLate / TzDeltaRatio。
+        // 候选登记后新增成交自然落在最新桶、优先进入后段切片，
+        // 等价于“形成期后段”而无需单独基线快照，且回填重演口径一致。
+        decimal lateAsk = 0m, lateBid = 0m;
+        if (deltaDenominator > 0m)
+        {
+            var byBucket = new Dictionary<DateTime, decimal[]>();
+            for (decimal p = zone.TzBandLow; p < zone.TzBandHigh; p += 1m)
+            {
+                if (!session.Bins.TryGetValue(p, out BinState? bin))
+                    continue;
+                foreach (KeyValuePair<DateTime, decimal[]> kv in bin.Buckets)
+                {
+                    if (!byBucket.TryGetValue(kv.Key, out decimal[]? agg))
+                    {
+                        agg = new decimal[2];
+                        byBucket[kv.Key] = agg;
+                    }
+                    agg[0] += kv.Value[0];
+                    agg[1] += kv.Value[1];
+                }
+            }
+            decimal lateTarget = deltaDenominator * LateDeltaVolumeShare;
+            foreach (KeyValuePair<DateTime, decimal[]> kv in byBucket.OrderByDescending(x => x.Key))
+            {
+                lateAsk += kv.Value[0];
+                lateBid += kv.Value[1];
+                if (lateAsk + lateBid >= lateTarget)
+                    break;
+            }
+        }
+        zone.TzNetDeltaLate = lateAsk - lateBid;
+        decimal lateDenominator = lateAsk + lateBid;
+        zone.TzDeltaRatio = lateDenominator > 0m ? Math.Abs(zone.TzNetDeltaLate) / lateDenominator : 0m;
         zone.TzUnknownShare = volume > 0m ? unknown / volume : 0m;
-        zone.TzP90BinVolume = p90;
-        zone.TzDensityRatio = p90 > 0m && zone.TzBandWidthPoints > 0m
-            ? volume / zone.TzBandWidthPoints / p90
+        zone.TzP92BinVolume = p92;
+        zone.TzDensityRatio = p92 > 0m && zone.TzBandWidthPoints > 0m
+            ? volume / zone.TzBandWidthPoints / p92
             : 0m;
         zone.TrappedZoneScore = zone.TzDensityRatio;
         zone.TzGrade = zone.TzDensityRatio >= GradeADensity ? "A" : "B";
         zone.TzAtr14M5 = bar.Atr14;
 
-        // 暂定离开距离（按当前主导 delta 方向判定离开侧，未离开记 0）；
+        // 暂定离开距离（按后段主导 delta 方向判定离开侧，未离开记 0）；
         // 成立时由 SetDeparture 以成立口径覆盖并冻结。
         decimal departure = 0m;
-        if (zone.TzNetDelta > 0m && bar.Close < zone.TzBandLow)
+        if (zone.TzNetDeltaLate > 0m && bar.Close < zone.TzBandLow)
             departure = zone.TzBandLow - bar.Close;
-        else if (zone.TzNetDelta < 0m && bar.Close > zone.TzBandHigh)
+        else if (zone.TzNetDeltaLate < 0m && bar.Close > zone.TzBandHigh)
             departure = bar.Close - zone.TzBandHigh;
         SetDeparture(zone, departure, bar.Atr14);
     }
@@ -971,19 +1030,19 @@ public sealed class TrappedZoneEngine
         return volume;
     }
 
-    private static decimal CurrentP90(SessionState session)
+    private static decimal CurrentP92(SessionState session)
     {
         var volumes = session.Bins.Values.Where(b => b.Volume > 0m).Select(b => b.Volume).ToList();
-        return volumes.Count == 0 ? 0m : Percentile90(volumes);
+        return volumes.Count == 0 ? 0m : Percentile92(volumes);
     }
 
-    /// <summary>90 分位（nearest-rank：升序后取 ceil(0.9n) 位），分母只含非零 bin。</summary>
-    private static decimal Percentile90(IEnumerable<decimal> volumes)
+    /// <summary>92 分位（nearest-rank：升序后取 ceil(0.92n) 位），分母只含非零 bin。2.31 起由 90 升 92。</summary>
+    private static decimal Percentile92(IEnumerable<decimal> volumes)
     {
         var sorted = volumes.OrderBy(v => v).ToList();
         if (sorted.Count == 0)
             return 0m;
-        int rank = (int)Math.Ceiling(0.90 * sorted.Count);
+        int rank = (int)Math.Ceiling(0.92 * sorted.Count);
         return sorted[Math.Clamp(rank - 1, 0, sorted.Count - 1)];
     }
 
@@ -1052,6 +1111,20 @@ public sealed class TrappedZoneEngine
             session.Bins[binLow] = bin;
         }
         return bin;
+    }
+
+    private static void AddToBucket(BinState bin, DateTime time, decimal askVolume, decimal bidVolume)
+    {
+        if (askVolume <= 0m && bidVolume <= 0m)
+            return;
+        DateTime bucket = FloorToM5(time);
+        if (!bin.Buckets.TryGetValue(bucket, out decimal[]? agg))
+        {
+            agg = new decimal[2];
+            bin.Buckets[bucket] = agg;
+        }
+        agg[0] += askVolume;
+        agg[1] += bidVolume;
     }
 
     private static void TouchBin(BinState bin, DateTime time)

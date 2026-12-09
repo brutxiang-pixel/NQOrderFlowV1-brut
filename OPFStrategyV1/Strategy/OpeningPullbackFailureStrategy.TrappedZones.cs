@@ -23,7 +23,7 @@ namespace OPFStrategyV1.Strategy;
 // 带内净主动成交方向是套牢库存的代理变量，不是库存实测（规格代理变量声明）。
 public sealed partial class OpeningPullbackFailureStrategy
 {
-    private const int TzSchemaVersion = 1;
+    private const int TzSchemaVersion = 2; // 2.31：加 TzRunId/TzDeltaRatioFull/TzNetDeltaLate，TzP90→TzP92，CSV 按品种分文件
     private const int TzMaxBackfillSessions = 10;
     private const int TzBackfillScanBarCap = 10000;
     private const int TzBackfillAtrSeedBars = 20;
@@ -38,6 +38,8 @@ public sealed partial class OpeningPullbackFailureStrategy
     private readonly object _tzLock = new();
     private TrappedZoneEngine? _tzEngine;
     private string _tzLogDirectory = string.Empty;
+    private string _tzSymbol = string.Empty;
+    private string _tzRunId = string.Empty;
     private bool _tzInitializeAttempted;
     private bool _tzFlushed;
     private DateTime? _tzLiveSession;
@@ -96,6 +98,10 @@ public sealed partial class OpeningPullbackFailureStrategy
                 var symbol = _snapshot?.InstrumentProfile.Instrument;
                 if (string.IsNullOrWhiteSpace(symbol))
                     symbol = Security?.Code ?? "UNKNOWN";
+                _tzSymbol = symbol;
+                // 运行批次号（2.31）：重启追加同文件时靠 TzRunId 去重，
+                // 格式 yyyyMMddHHmmss-短随机（UTC）。
+                _tzRunId = $"{DateTime.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid():N}"[..21];
                 _tzEngine = new TrappedZoneEngine(symbol);
                 _tzLogDirectory = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -527,25 +533,29 @@ public sealed partial class OpeningPullbackFailureStrategy
 
     // ------------------------------------------------------------------ 日志
 
-    private string TzZonesCsvPath => Path.Combine(_tzLogDirectory, "trapped_zones.csv");
-    private string TzEventsCsvPath => Path.Combine(_tzLogDirectory, "trapped_zone_events.csv");
-    private string TzBinsCsvPath => Path.Combine(_tzLogDirectory, "trapped_zone_bins.csv");
+    // 2.31：CSV 按品种分文件，NQ/MNQ 双实例不再写同一文件重复记行/互相锁文件。
+    private string TzFileSymbol => string.IsNullOrWhiteSpace(_tzSymbol)
+        ? "UNKNOWN"
+        : new string(_tzSymbol.Select(c => char.IsLetterOrDigit(c) || c is '-' or '_' ? c : '_').ToArray());
+    private string TzZonesCsvPath => Path.Combine(_tzLogDirectory, $"trapped_zones_{TzFileSymbol}.csv");
+    private string TzEventsCsvPath => Path.Combine(_tzLogDirectory, $"trapped_zone_events_{TzFileSymbol}.csv");
+    private string TzBinsCsvPath => Path.Combine(_tzLogDirectory, $"trapped_zone_bins_{TzFileSymbol}.csv");
 
     private const string TzZonesCsvHeader =
-        "TzSchemaVersion,TzLogKind,TzZoneId,TzSessionDate,TzSymbol,TzKind,TzBandLow,TzBandHigh," +
+        "TzSchemaVersion,TzRunId,TzLogKind,TzZoneId,TzSessionDate,TzSymbol,TzKind,TzBandLow,TzBandHigh," +
         "TzBandWidthPoints,TzCandidateTime,TzEstablishedTime,TzBandVolume,TzBandAskVolume,TzBandBidVolume," +
-        "TzBandUnknownVolume,TzNetDelta,TzDeltaRatio,TzUnknownShare,TzDensityRatio,TzP90BinVolume,TzGrade," +
+        "TzBandUnknownVolume,TzNetDelta,TzDeltaRatio,TzDeltaRatioFull,TzNetDeltaLate,TzUnknownShare,TzDensityRatio,TzP92BinVolume,TzGrade," +
         "TzDeparturePoints,TzDepartureBandWidths,TzDepartureAtrMultiple,TzAtr14M5,TzState,TzRetestCount," +
         "TzClosedTime,TzCloseReason,TzIsControl,TzControlOfZoneId,TzControlSeed,TzOrigin,TzBackfillFidelity," +
         "TzCandidateBar,TzEstablishedBar,TrappedZoneScore";
 
     private const string TzEventsCsvHeader =
-        "TzSchemaVersion,TzLogKind,TzZoneId,TzSessionDate,TzSymbol,TzKind,TzIsControl,TzOrigin," +
+        "TzSchemaVersion,TzRunId,TzLogKind,TzZoneId,TzSessionDate,TzSymbol,TzKind,TzIsControl,TzOrigin," +
         "TzBackfillFidelity,TzEventType,TzEventTime,TzEventClose,TzRetestIndex,TzReactionPoints," +
         "TzReactionBandWidths,TzCrossedFarEdge,TzBarsToReaction,TzSessionPhase";
 
     private const string TzBinsCsvHeader =
-        "TzSchemaVersion,TzExportTime,TzExportReason,TzSessionDate,TzSymbol,TzBinLow,TzBinVolume," +
+        "TzSchemaVersion,TzRunId,TzExportTime,TzExportReason,TzSessionDate,TzSymbol,TzBinLow,TzBinVolume," +
         "TzBinAskVolume,TzBinBidVolume,TzBinUnknownVolume,TzBinFirstTradeTime,TzBinLastTradeTime,TzBinTradeCount";
 
     // 区状态变更事件时写区登记行（追加行保审计，§7.1）+ 事件行（§7.2）。
@@ -582,8 +592,9 @@ public sealed partial class OpeningPullbackFailureStrategy
             ExportTzBins(session, "Established", barTime, finalExport: false);
     }
 
-    private static string BuildTzZoneRow(TrappedZone zone) => TzCsvRow(
+    private string BuildTzZoneRow(TrappedZone zone) => TzCsvRow(
         TzSchemaVersion,
+        _tzRunId,
         zone.TzIsControl ? "trapped_zone_control" : "trapped_zone",
         zone.TzZoneId,
         TzFmtDate(zone.TzSessionDate),
@@ -600,9 +611,11 @@ public sealed partial class OpeningPullbackFailureStrategy
         zone.TzBandUnknownVolume,
         zone.TzNetDelta,
         zone.TzDeltaRatio,
+        zone.TzDeltaRatioFull,
+        zone.TzNetDeltaLate,
         zone.TzUnknownShare,
         zone.TzDensityRatio,
-        zone.TzP90BinVolume,
+        zone.TzP92BinVolume,
         zone.TzGrade,
         zone.TzDeparturePoints,
         zone.TzDepartureBandWidths,
@@ -621,11 +634,12 @@ public sealed partial class OpeningPullbackFailureStrategy
         zone.TzEstablishedBar,
         zone.TrappedZoneScore);
 
-    private static string BuildTzEventRow(TzZoneEvent zoneEvent)
+    private string BuildTzEventRow(TzZoneEvent zoneEvent)
     {
         var zone = zoneEvent.Zone;
         return TzCsvRow(
             TzSchemaVersion,
+            _tzRunId,
             zone.TzIsControl ? "trapped_zone_control" : "trapped_zone_event",
             zone.TzZoneId,
             TzFmtDate(zone.TzSessionDate),
@@ -663,12 +677,15 @@ public sealed partial class OpeningPullbackFailureStrategy
                 return;
             }
 
-            var symbol = _snapshot?.InstrumentProfile.Instrument ?? string.Empty;
+            var symbol = !string.IsNullOrWhiteSpace(_tzSymbol)
+                ? _tzSymbol
+                : _snapshot?.InstrumentProfile.Instrument ?? string.Empty;
             var rows = new StringBuilder();
             foreach (var bin in bins.OrderBy(x => x.TzBinLow))
             {
                 rows.AppendLine(TzCsvRow(
                     TzSchemaVersion,
+                    _tzRunId,
                     TzFmtTime(exportTime),
                     reason,
                     TzFmtDate(bin.TzSessionDate),
@@ -747,7 +764,7 @@ public sealed partial class OpeningPullbackFailureStrategy
                 Directory.CreateDirectory(_tzLogDirectory);
                 File.AppendAllText(
                     Path.Combine(_tzLogDirectory, "trapped_zone_info.log"),
-                    $"{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss.fff} TRAPPED_ZONE {message}{Environment.NewLine}");
+                    $"{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss.fff} TRAPPED_ZONE symbol={_tzSymbol} run={_tzRunId} {message}{Environment.NewLine}");
             }
         }
         catch
