@@ -31,6 +31,7 @@ public sealed partial class OpeningPullbackFailureStrategy
         base.OnNewTrade(trade);
         RecordMicrostructureEvent("OnNewTrade", trade);
         RecordFootprintTrade(trade);
+        RecordTrappedZoneTrade(trade, fromBatch: false);
         RecordZoneBehaviorTrade(trade);
         RecordMarketExecutionTapeTrade(trade);
         RecordEntryTrade(trade);
@@ -44,6 +45,7 @@ public sealed partial class OpeningPullbackFailureStrategy
         foreach (var trade in batch)
         {
             RecordMicrostructureEvent("OnNewTrades", trade);
+            RecordTrappedZoneTrade(trade, fromBatch: true);
             UpdateActiveProtectionObservation(trade.Price, trade.Time);
         }
     }

@@ -272,6 +272,23 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
     [DisplayName("Enable Research Logging")]
     public bool EnableResearchLogging { get; set; } = true;
 
+    [Category("OPF TrappedZone")]
+    [DisplayName("Enable TrappedZone Recording")]
+    [Description("TrappedZone aggregation/recording/backfill only. Never affects orders, stops, targets or gates.")]
+    public bool EnableTrappedZoneRecording { get; set; } = true;
+
+    [Category("OPF TrappedZone")]
+    [DisplayName("Show TrappedZones")]
+    public bool ShowTrappedZones { get; set; } = true;
+
+    [Category("OPF TrappedZone")]
+    [DisplayName("TrappedZone Backfill Sessions")]
+    public int TzBackfillSessions { get; set; } = 2;
+
+    [Category("OPF TrappedZone")]
+    [DisplayName("TrappedZone Draw Expired")]
+    public bool TzDrawExpired { get; set; }
+
     [Category("OPF HUD")]
     [DisplayName("Show Research HUD")]
     public bool ShowResearchHud { get; set; } = true;
@@ -484,6 +501,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
                 ActualExecutionPaths = ReplayExecutionPath
             }, LiveAccountScope.FromPortfolio(Portfolio));
         RestoreHistoricalSignificantZones();
+        InitializeTrappedZones();
 
         if (EnableResearchLogging)
         {
@@ -935,6 +953,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         FlushMicrostructureAudit();
         _researchLogger?.FlushMicrostructureAudit();
         FlushFootprintCollection();
+        FlushTrappedZones();
         _researchLogger?.FlushFootprintFeatures();
         FinalizeSweepReclaimCollection();
         _researchLogger?.FlushSweepReclaim();
@@ -1126,6 +1145,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         UpdateSweepReclaimCollection(current);
         UpdateZoneBehaviorLedger(current, zones, zoneLifecycleEvents);
         UpdateSignificantZones(current, regime, zones);
+        UpdateTrappedZonesOnClosedBar(current);
         UpdateGexIntradayRefresh(current);
         EvaluateEsCrossMarketPaths(current);
 
@@ -1200,6 +1220,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             DrawArchivedHistoricalExecutionLines(context);
 
         DrawSignificantZones(context);
+        DrawTrappedZones(context);
 
         if (ShowResearchHud)
         {

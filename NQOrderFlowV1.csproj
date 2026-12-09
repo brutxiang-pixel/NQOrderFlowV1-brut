@@ -48,6 +48,10 @@
 			<Private>false</Private>
 		</Reference>
 
+		<Reference Include="OFT.Platform.Core">
+			<HintPath>$(ATASPlatformDir)\OFT.Platform.Core.dll</HintPath>
+			<Private>false</Private>
+		</Reference>
 		<Reference Include="OFT.Rendering">
 			<HintPath>$(ATASPlatformDir)\OFT.Rendering.dll</HintPath>
 			<Private>false</Private>
@@ -57,7 +61,7 @@
 		</Reference>
 	</ItemGroup>
 
-	<Target Name="CopyToATAS" AfterTargets="Build">
+	<Target Name="CopyToATAS" AfterTargets="Build" Condition="'$(OS)'=='Windows_NT'">
 		<Copy SourceFiles="$(TargetPath)"
 			  DestinationFolder="$(APPDATA)\ATAS\Strategies"
 			  OverwriteReadOnlyFiles="true" />
