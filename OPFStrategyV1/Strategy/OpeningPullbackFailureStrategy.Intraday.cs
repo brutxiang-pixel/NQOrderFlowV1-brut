@@ -70,7 +70,12 @@ public sealed partial class OpeningPullbackFailureStrategy
         _nextContextAudit = default;
         _lastIntradayEvaluation = default;
         _lastEntryTradeTime = default;
-        lock (_intradaySync) _entryTape.Clear();
+        lock (_intradaySync)
+        {
+            _entryTape.Clear();
+            _scalpReplenishment.Reset();
+            _scalpAttempts.Clear();
+        }
         _completedFrames.Clear();
         _dailyAverages.Clear();
         var provider = DataProvider?.CandlesDataProvider;
@@ -118,6 +123,9 @@ public sealed partial class OpeningPullbackFailureStrategy
             _lastEntryTradeTime = trade.Time;
             _entryTape.Enqueue((trade.Time, trade.Price, trade.Volume, trade.Direction == ATAS.Indicators.TradeDirection.Buy ? trade.Volume :
                 trade.Direction == ATAS.Indicators.TradeDirection.Sell ? -trade.Volume : 0m));
+            if (EnableMnqIcebergAbsorptionScalp && trade.Time >= _intradayStartedUtc && IntradayEntryPolicy.IsIcebergScalpProduct(Security?.Code) &&
+                trade.Direction is ATAS.Indicators.TradeDirection.Buy or ATAS.Indicators.TradeDirection.Sell)
+                _scalpReplenishment.Trade(trade.Price, trade.Direction == ATAS.Indicators.TradeDirection.Buy, trade.Time, DateTime.UtcNow, Security?.Code);
             while (_entryTape.Count > 0 && _entryTape.Peek().Time < trade.Time.AddSeconds(-60)) _entryTape.Dequeue();
         }
     }
@@ -162,6 +170,7 @@ public sealed partial class OpeningPullbackFailureStrategy
 
     private string? ContextEntryReason(CandidateSignal signal, OpfCandle candle, string path, decimal risk)
     {
+        if (path == IntradayEntryPolicy.IcebergAbsorptionScalpPath) return null;
         var decisionTime = candle.Time;
         if (_intradayEvidence.TryGetValue(signal.SignalId, out var evidence)) candle = evidence;
         RefreshCompletedContext(decisionTime);
@@ -176,9 +185,6 @@ public sealed partial class OpeningPullbackFailureStrategy
             return "Micro:ReversalAgainstInitiative";
         var obstacles = _completedFrames.Values.Where(x => x.Name is "4H" or "6H" or "D")
             .Select(x => isLong ? x.High : x.Low).Concat(_dailyAverages.Values.Where(x => x.HasValue).Select(x => x!.Value));
-        obstacles = obstacles.Concat(_significantZones.Values.Where(z => z.Side != signal.Side &&
-            z.State is SignificantZoneState.Active or SignificantZoneState.TestedOnce or SignificantZoneState.TestedTwice)
-            .Select(z => isLong ? Math.Min(z.InnerBoundary, z.OuterBoundary) : Math.Max(z.InnerBoundary, z.OuterBoundary)));
         var distance = obstacles.Select(x => isLong ? x - candle.Close : candle.Close - x).Where(x => x > 0m).DefaultIfEmpty(decimal.MaxValue).Min();
         var tick = _snapshot!.InstrumentProfile.TickSize;
         var feePoints = _actualCommissionPerContractRoundTrip / _snapshot.InstrumentProfile.PointValue + tick * 2m;
@@ -196,6 +202,8 @@ public sealed partial class OpeningPullbackFailureStrategy
         _lastIntradayEvaluation = now;
         var price = value > 0 ? value : raw.Close;
         var live = ToOpfCandle(bar, raw) with { Time = now, Close = price };
+        foreach (var execution in ActiveReplayExecutions().Where(x => x.ResearchPath == IntradayEntryPolicy.IcebergAbsorptionScalpPath))
+            ScheduleStaleUnfilledEntryAbortIfNeeded(execution, live);
         foreach (var pair in _intradayPairs.Where(x => live.Time >= x.Value.Time &&
             (x.Value.IsLong ? price <= x.Value.Stop : price >= x.Value.Stop)))
             _intradayFalseBreaks.Add(pair.Key);

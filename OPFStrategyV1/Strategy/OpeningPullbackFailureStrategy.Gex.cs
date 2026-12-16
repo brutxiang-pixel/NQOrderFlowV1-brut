@@ -27,7 +27,7 @@ public sealed partial class OpeningPullbackFailureStrategy
     private DateTime? _gexLastForcedRefreshRequestUtc;
 
     private static string GexConfigDirectory() =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ATAS", "StrategyConfigs");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), OPFStrategyV1.Core.Versions.StrategyVersions.PlatformDataDirectory, "StrategyConfigs");
 
     /// <summary>
     /// Re-reads the local GEX snapshot file from disk. Safe to call repeatedly (e.g. once per closed
@@ -125,7 +125,7 @@ public sealed partial class OpeningPullbackFailureStrategy
     }
 
     /// <summary>
-    /// Gate0 SignificantZone × GEX shadow audit. Writes CSV only; never changes eligibility,
+    /// Gate0 GEX shadow audit. Writes CSV only; never changes eligibility,
     /// ManualAlert fire, stops/targets, path priority, or order submission.
     /// </summary>
     private void AuditGexCandidate(CandidateSignal signal, OpfCandle candle, string path, string auditPhase = "Candidate")
@@ -158,22 +158,6 @@ public sealed partial class OpeningPullbackFailureStrategy
             // F0 fail: record inactivity only; do not invent soft space/regime tags from missing/stale data.
             tags.Add("SHADOW_PREFILTER_INACTIVE");
         }
-        else if (IsSignificantZoneFirstTouchPath(path))
-        {
-            AppendSignificantZoneGexShadowTags(
-                signal.Side,
-                price,
-                gexRegime,
-                cw,
-                pw,
-                emUsedPct,
-                emRemainingUpper,
-                emRemainingLower,
-                roleFlipState,
-                tags,
-                ref sizeHint);
-        }
-
         _researchLogger.AppendGexCandidateAudit(
             _snapshot.SnapshotId,
             candle.Time,
@@ -213,48 +197,6 @@ public sealed partial class OpeningPullbackFailureStrategy
         cw is not null &&
         pw is not null &&
         zg is not null;
-
-    private static void AppendSignificantZoneGexShadowTags(
-        TradeSide side,
-        decimal price,
-        string gexRegime,
-        GexLevel? cw,
-        GexLevel? pw,
-        string emUsedPct,
-        string emRemainingUpper,
-        string emRemainingLower,
-        string roleFlipState,
-        List<string> tags,
-        ref string sizeHint)
-    {
-        if (side == TradeSide.Long)
-        {
-            if (IsNearUpperSpaceBound(price, cw?.Price, emRemainingUpper))
-                tags.Add("SHADOW_NO_SPACE");
-
-            if (string.Equals(gexRegime, "NegGamma", StringComparison.Ordinal))
-            {
-                tags.Add("SHADOW_NEG_GAMMA_LONG_HALF");
-                sizeHint = "0.5";
-            }
-        }
-        else
-        {
-            if (IsNearLowerSpaceBound(price, pw?.Price, emRemainingLower))
-                tags.Add("SHADOW_NO_SPACE");
-
-            if (TryParseEmUsedPct(emUsedPct, out var used) && used > 70m)
-                tags.Add("SHADOW_NO_SPACE");
-
-            if (string.Equals(gexRegime, "PosGamma", StringComparison.Ordinal))
-                tags.Add("SHADOW_POS_GAMMA_SHORT_STRICT");
-        }
-
-        // Role-flip conflict only when wall state is known from feed. Current snapshot has no wall-state
-        // history → RoleFlipState stays Unknown and we never invent SHADOW_ROLE_FLIP_CONFLICT.
-        if (string.Equals(roleFlipState, "Conflict", StringComparison.OrdinalIgnoreCase))
-            tags.Add("SHADOW_ROLE_FLIP_CONFLICT");
-    }
 
     private static bool IsNearUpperSpaceBound(decimal price, decimal? callWall, string emRemainingUpper)
     {

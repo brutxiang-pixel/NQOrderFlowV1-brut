@@ -19,6 +19,8 @@ void AssertClock(bool value, string name) { if (!value) throw new Exception(name
 AssertClock(!ExecutionClock.IsHistorical(DateTime.SpecifyKind(now.AddMinutes(-5), DateTimeKind.Unspecified), now), "UTC candle without Kind stays live on Beijing host");
 AssertClock(!ExecutionClock.IsHistorical(now, now), "UTC live candle");
 AssertClock(ExecutionClock.IsHistorical(now.AddDays(-1), now), "old Replay candle stays historical");
+AssertClock(!ExecutionClock.IsHistorical(now.AddDays(-1), now, now), "recent live market event keeps stale continuous-chart candle in live options mode");
+AssertClock(ExecutionClock.IsHistorical(now.AddDays(-1), now, now.AddDays(-1)), "historical Replay remains as-of when market events are historical");
 AssertClock(ExecutionClock.MarketSilence(now, null, true, now.AddSeconds(-1)) == TimeSpan.FromSeconds(1), "missing SDK metrics use observed chart reception");
 AssertClock(ExecutionClock.MarketSilence(now, now.AddSeconds(-20), true, now) == TimeSpan.FromSeconds(20), "stale SDK reception cannot be hidden by chart fallback");
 AssertClock(ExecutionClock.MarketSilence(now, null, false, now) is null, "disconnected feed cannot use chart fallback");
@@ -108,7 +110,7 @@ Check(OptionsProxyEntryGate.Evaluate(gammaContext with { GammaConcentrationStrik
     EventKind = "Reject", UnderlyingPrice = 5009m, UnderlyingPrice60sAgo = 5012m, UnderlyingPrice5mAgo = 5012m }, now,
     "ESGammaConcentrationResponse", false, 110m, 111m, 99m, 100m, 10m) is null,
     "unsigned gamma concentration maps to call wall for short rejection");
-Check(Gate(Context(es: 5000m, prior: 5000m), path: "SignificantZoneFirstTouchLong", close: 100.5m) is null, "non-breakout path uses ES response as context only");
+Check(Gate(Context(es: 5000m, prior: 5000m), path: "ObservationConfirm", close: 100.5m) is null, "non-breakout path uses ES response as context only");
 Check(Gate(Context(status: "Unavailable")) == "OptionsGate:DataUnavailable", "missing data blocked");
 Check(Gate(Context(age: -1)) == "OptionsGate:FutureData", "future data blocked");
 Check(Gate(Context(age: 301)) == "OptionsGate:Stale", "stale data blocked");
@@ -158,6 +160,9 @@ Check(expiry <= now.AddHours(6), "expired 0DTE is rejected at cutoff");
 Check(OptionsProxyExpiry.ToUtc(new DateTime(2026, 12, 7), "E1AZ6 P7800").Hour == 21, "winter DST handled");
 Check(OptionsProxyExpiry.ToUtc(new DateTime(2026, 11, 27), "EW4X6 P7800").Hour == 18, "Thanksgiving early close");
 Check(OptionsProxyExpiry.ToUtc(new DateTime(2026, 10, 12), "ESZ6 C7880").Hour == 0, "unknown quarterly expiry not extended");
+var monthEnd = OptionsProxyExpiry.ToUtc(new DateTime(2026, 11, 30), "EWX6 P7370");
+Check(monthEnd == new DateTime(2026, 11, 30, 21, 0, 0, DateTimeKind.Utc) &&
+    monthEnd > new DateTime(2026, 11, 30, 9, 17, 0, DateTimeKind.Utc), "month-end Rithmic chain stays live until Chicago close");
 var explicitUtc = new DateTime(2026, 10, 12, 18, 15, 0, DateTimeKind.Utc);
 Check(OptionsProxyExpiry.ToUtc(explicitUtc, "E2AV6 C7880") == explicitUtc, "explicit expiry preserved");
 Check(OptionsProxyExpiry.ExchangeDate(new DateTime(2026, 10, 13, 1, 0, 0, DateTimeKind.Utc)) == new DateTime(2026, 10, 12), "series date uses exchange calendar");
@@ -179,6 +184,15 @@ try
     Check(OptionsProxySnapshotStore.ReadLatest(latest) == next, "consumer observes updated ES snapshot");
     Check(OptionsProxySnapshotStore.ReadLatest(latest).HasAnchorFor(now.Date, now.AddSeconds(10)), "anchor survives file round trip and restart");
     Check(OptionsProxySnapshotStore.ReadAsOf(archive, now) == first, "Replay excludes future ES context");
+    const string rithmic = "RITHMIC_ES_OPTION_CHAIN_RESPONSE";
+    Check(OptionsProxySnapshotStore.ReadAsOf(archive, now, rithmic).Status == "Unavailable", "Replay cannot use a legacy source for Rithmic options");
+    var rithmicModel = first with { Source = rithmic, CapturedAtUtc = now.AddSeconds(-20) };
+    OptionsProxySnapshotStore.Publish(latest, archive, rithmicModel, true);
+    Check(OptionsProxySnapshotStore.ReadAsOf(archive, now, rithmic) == rithmicModel, "Replay ignores newer legacy evidence");
+    var disconnected = EsOptionsProxySnapshot.Unavailable("optionFeedReloading") with { Source = rithmic, CapturedAtUtc = now.AddSeconds(-5) };
+    OptionsProxySnapshotStore.Publish(latest, archive, disconnected, true);
+    OptionsProxySnapshotStore.Publish(latest, archive, rithmicModel with { CapturedAtUtc = now.AddSeconds(1) }, true);
+    Check(OptionsProxySnapshotStore.ReadAsOf(archive, now, rithmic) == disconnected, "Replay honors route loss and ignores future recovery");
     Check(OptionsProxySnapshotStore.ReadAsOf(archive, now.AddMinutes(-1)).Status == "Unavailable", "Replay without prior history remains blocked");
     File.AppendAllText(archive, "{interrupted");
     Check(OptionsProxySnapshotStore.ReadAsOf(archive, now) == first, "interrupted archive tail preserves valid evidence");

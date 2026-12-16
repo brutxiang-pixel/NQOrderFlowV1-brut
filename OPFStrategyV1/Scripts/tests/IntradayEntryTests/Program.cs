@@ -2,7 +2,201 @@ using OPFStrategyV1.Strategy;
 using OPFStrategyV1.Core.MarketData;
 
 var now = new DateTime(2026, 10, 14, 10, 0, 0, DateTimeKind.Utc);
+
+Check(EntryOrderLifecyclePolicy.ShouldCancelIocRemainder("IcebergAbsorptionScalp", "Active", 0m, 1m, false), "active unfilled iceberg IOC entry is canceled after its fill grace period");
+Check(!EntryOrderLifecyclePolicy.ShouldCancelIocRemainder("IcebergAbsorptionScalp", "Done", 0m, 1m, false), "terminal iceberg entry needs no IOC cancel");
+Check(!EntryOrderLifecyclePolicy.ShouldCancelIocRemainder("IcebergAbsorptionScalp", "Active", 0.5m, 0.5m, false), "partial iceberg entry is handled by partial-fill protection");
+Check(!EntryOrderLifecyclePolicy.ShouldCancelIocRemainder("BreakawayFvg", "Active", 0m, 1m, false), "non-scalp entry keeps its configured lifetime");
+Check(!EntryOrderLifecyclePolicy.ShouldCancelIocRemainder("IcebergAbsorptionScalp", "Active", 0m, 1m, true), "completed execution cannot schedule an IOC cancel");
 void Check(bool value, string name) { if (!value) throw new InvalidOperationException(name); Console.WriteLine("PASS " + name); }
+
+IcebergReplenishment.Signal? SimulateRefill(IcebergReplenishment detector, bool isLong, bool withTrades)
+{
+    void Depth(int ms, decimal size) => detector.Depth(3619.8m, isLong, size, now.AddMilliseconds(ms), now.AddMilliseconds(ms));
+    void Attack(int ms) { if (withTrades) detector.Trade(3619.8m, !isLong, now.AddMilliseconds(ms), now.AddMilliseconds(ms)); }
+    Depth(0, 2m);
+    Attack(100);
+    Attack(105);
+    Depth(110, 1m);
+    return detector.Depth(3619.8m, isLong, 2m, now.AddMilliseconds(120), now.AddMilliseconds(120)) ??
+        detector.FreshSignals(now.AddMilliseconds(120)).SingleOrDefault();
+}
+
+foreach (bool isLong in new[] { true, false })
+{
+    var detector = new IcebergReplenishment();
+    var refill = SimulateRefill(detector, isLong, true);
+    Check(refill is { Price: 3619.8m } && refill.IsLong == isLong, "one same-price refill after two attacks qualifies on the correct passive side");
+    Check(detector.FreshSignals(now.AddSeconds(6)).Length == 0, "inferred refill expires after the reaction window");
+    Check(refill is not null && detector.Consume(refill) && !detector.Consume(refill), "inferred candidate is consumed once");
+}
+IcebergReplenishment.Signal? DelayedRefill(string instrument, int matchMs, int latencyMs)
+{
+    var detector = new IcebergReplenishment();
+    DateTime At(int ms) => now.AddMilliseconds(ms);
+    detector.Depth(100m, true, 2m, now, At(latencyMs), instrument);
+    detector.Trade(100m, false, At(50), At(50 + latencyMs), instrument);
+    detector.Trade(100m, false, At(100), At(100 + latencyMs), instrument);
+    detector.Depth(100m, true, 1m, At(100 + matchMs), At(100 + matchMs + latencyMs), instrument);
+    return detector.Depth(100m, true, 2m, At(120 + matchMs), At(120 + matchMs + latencyMs), instrument);
+}
+Check(DelayedRefill("MNQZ6", 350, 1500) is not null && DelayedRefill("MNQZ6", 351, 1500) is null &&
+    DelayedRefill("NQZ6", 500, 1500) is not null && DelayedRefill("NQZ6", 501, 1500) is null &&
+    DelayedRefill("NQZ6", 250, 1501) is null && DelayedRefill("ESZ6", 251, 1000) is null,
+    "refill timing is instrument-specific and delayed market events still expire");
+var oneAttack = new IcebergReplenishment();
+oneAttack.Depth(3619.8m, true, 2m, now, now);
+oneAttack.Trade(3619.8m, false, now.AddMilliseconds(100), now.AddMilliseconds(100));
+oneAttack.Depth(3619.8m, true, 1m, now.AddMilliseconds(110), now.AddMilliseconds(110));
+Check(oneAttack.Depth(3619.8m, true, 2m, now.AddMilliseconds(120), now.AddMilliseconds(120)) is null, "one attack and refill do not qualify");
+var attackWithoutRefill = new IcebergReplenishment();
+attackWithoutRefill.Depth(3619.8m, true, 2m, now, now);
+attackWithoutRefill.Trade(3619.8m, false, now.AddMilliseconds(100), now.AddMilliseconds(100));
+attackWithoutRefill.Trade(3619.8m, false, now.AddMilliseconds(110), now.AddMilliseconds(110));
+Check(attackWithoutRefill.FreshSignals(now.AddMilliseconds(110)).Length == 0, "two attacks without replenishment do not qualify");
+var outsideWindow = new IcebergReplenishment();
+outsideWindow.Depth(3619.8m, true, 2m, now, now);
+outsideWindow.Trade(3619.8m, false, now.AddMilliseconds(100), now.AddMilliseconds(100));
+outsideWindow.Depth(3619.8m, true, 2m, now.AddMilliseconds(2100), now.AddMilliseconds(2100));
+outsideWindow.Trade(3619.8m, false, now.AddMilliseconds(2201), now.AddMilliseconds(2201));
+outsideWindow.Depth(3619.8m, true, 1m, now.AddMilliseconds(2210), now.AddMilliseconds(2210));
+Check(outsideWindow.Depth(3619.8m, true, 2m, now.AddMilliseconds(2220), now.AddMilliseconds(2220)) is null, "attacks outside the two-second window do not qualify");
+var cancelledRefill = new IcebergReplenishment();
+var beforeCancel = SimulateRefill(cancelledRefill, true, true);
+cancelledRefill.Depth(3619.8m, true, 0m, now.AddMilliseconds(600), now.AddMilliseconds(600));
+Check(beforeCancel is not null && !cancelledRefill.Consume(beforeCancel), "empty depth invalidates the inference before submission");
+var brokenRefill = new IcebergReplenishment();
+var beforeBreak = SimulateRefill(brokenRefill, false, true);
+brokenRefill.Trade(3619.9m, true, now.AddMilliseconds(600), now.AddMilliseconds(600));
+Check(beforeBreak is not null && brokenRefill.FreshSignals(now.AddMilliseconds(600)).Length == 0, "a trade through the absorption price invalidates the inference");
+Check(SimulateRefill(new IcebergReplenishment(), true, false) is null, "depth-only churn cannot qualify");
+var inferredLong = SimulateRefill(new IcebergReplenishment(), true, true)!;
+var absorbed = new[] { (now.AddMilliseconds(100), 3619.8m, 1m, -1m), (now.AddMilliseconds(105), 3619.8m, 1m, -1m) };
+var afterRefill = absorbed.Concat(new[] { (now.AddMilliseconds(600), 3619.9m, 1m, 1m), (now.AddMilliseconds(700), 3619.9m, 1m, 1m), (now.AddMilliseconds(720), 3619.9m, 1m, 1m) }).ToArray();
+Check(IntradayEntryPolicy.IcebergScalpStop(true, inferredLong.Price, .1m, inferredLong.AttackTime, inferredLong.ConfirmedAt,
+    now.AddMilliseconds(750), absorbed) is null &&
+    IntradayEntryPolicy.IcebergScalpStop(true, inferredLong.Price, .1m, inferredLong.AttackTime, inferredLong.ConfirmedAt,
+        now.AddMilliseconds(750), afterRefill) == 3619.7m, "inferred GC refill uses the same tape reclaim and structural stop rules");
+var reclaimTape = new (DateTime Time, decimal Price, decimal Volume, decimal Signed)[]
+{
+    (now, 100.25m, 2m, 2m),
+    (now.AddMilliseconds(50), 100m, 2.5m, -2.5m),
+    (now.AddMilliseconds(100), 100.5m, 2m, 2m)
+};
+Check(IntradayEntryPolicy.ScalpReclaimReady(true, 100m, .25m, reclaimTape) &&
+    !IntradayEntryPolicy.ScalpReclaimReady(true, 100m, .25m, reclaimTape.Take(2).ToArray()) &&
+    !IntradayEntryPolicy.ScalpReclaimReady(true, 100m, .25m,
+        reclaimTape.Select((x, i) => i == 1 ? (x.Time, x.Price, 3m, -3m) : x).ToArray()),
+    "scalp accepts two reclaim prints with intervening flow and at least 20 percent net active volume");
+var weakerReclaim = reclaimTape.Select((x, i) => i == 1 ? (x.Time, x.Price, 3m, -3m) : x).ToArray();
+Check(IntradayEntryPolicy.ScalpReclaimReady(true, 100m, .25m, weakerReclaim, "NQZ6") &&
+    !IntradayEntryPolicy.ScalpReclaimReady(true, 100m, .25m, weakerReclaim, "MNQZ6") &&
+    !IntradayEntryPolicy.ScalpReclaimReady(true, 100m, .25m, weakerReclaim.Take(1).ToArray(), "NQZ6"),
+    "NQ accepts lighter net reclaim, but still requires two signed reclaim prints");
+Check(IntradayEntryPolicy.IsSameScalpAbsorption(now.AddSeconds(4), now) &&
+    !IntradayEntryPolicy.IsSameScalpAbsorption(now.AddSeconds(6), now), "scalp suppresses duplicate evidence within the shared reaction window");
+
+foreach (var root in new[] { "MNQ", "NQ", "ES", "MES", "GC", "MGC" })
+{
+    Check(IntradayEntryPolicy.IsLocalIcebergScalp(root + "Z6", root.ToLowerInvariant() + "Z6") &&
+        !IntradayEntryPolicy.IsLocalIcebergScalp(root + "Z6", root + "H7"),
+        "scalp uses only the matching " + root + " contract");
+}
+Check(!IntradayEntryPolicy.IsLocalIcebergScalp("MNQZ6", "NQZ6") &&
+    !IntradayEntryPolicy.IsIcebergScalpProduct("RTYZ6"), "scalp rejects cross-product and unsupported instruments");
+var firstIceberg = new NativeIcebergEvent("MNQZ6", 42, now, 100m, true, 5m, 10m, false, now.AddMilliseconds(300));
+var refreshedIceberg = firstIceberg with { Time = now.AddSeconds(6), CapturedAtUtc = now.AddSeconds(7), Hidden = 8m, Filled = 14m };
+Check(firstIceberg.IsFreshScalpRefreshAfter(null) &&
+    refreshedIceberg.IsFreshScalpRefreshAfter(firstIceberg), "same native order can open a later replenishment segment");
+Check(!firstIceberg.IsFreshScalpRefreshAfter(refreshedIceberg) &&
+    !refreshedIceberg.IsFreshScalpRefreshAfter(refreshedIceberg) &&
+    !(refreshedIceberg with { Hidden = firstIceberg.Hidden }).IsFreshScalpRefreshAfter(firstIceberg) &&
+    !(refreshedIceberg with { Filled = firstIceberg.Filled }).IsFreshScalpRefreshAfter(firstIceberg) &&
+    !(refreshedIceberg with { Deleted = true }).IsFreshScalpRefreshAfter(firstIceberg) &&
+    !refreshedIceberg.IsFreshScalpRefreshAfter(firstIceberg with { Deleted = true }) &&
+    !(refreshedIceberg with { CapturedAtUtc = now.AddSeconds(10) }).IsFreshScalpRefreshAfter(firstIceberg),
+    "scalp rejects repeats, stale and out-of-order updates, deletions and non-replenishment");
+foreach (var side in new[] { 1m, -1m })
+{
+    var isLong = side > 0m;
+    var received = now.AddMilliseconds(400);
+    var decision = now.AddSeconds(1);
+    var scalpTape = new (DateTime Time, decimal Price, decimal Volume, decimal Signed)[]
+    {
+        (now.AddMilliseconds(-400), 100m, 2m, -2m * side),
+        (now.AddMilliseconds(-100), 100m - .25m * side, 2m, -2m * side),
+        (now.AddMilliseconds(500), 100m + .25m * side, 2m, 2m * side),
+        (now.AddMilliseconds(700), 100m + .5m * side, 2m, 2m * side),
+        (now.AddMilliseconds(800), 100m + .75m * side, 2m, 2m * side)
+    };
+    Check(IntradayEntryPolicy.IcebergScalpStop(isLong, 100m, .25m, now, received, decision, scalpTape) == 100m - .5m * side,
+        "scalp separates absorption and post-receipt reclaim " + isLong);
+    Check(IntradayEntryPolicy.IcebergScalpStop(isLong, 100m, .25m, now, received, decision, scalpTape, now.AddMilliseconds(-200)) is null,
+        "a later segment cannot reuse attack prints from a preceding attempt " + isLong);
+    Check(IntradayEntryPolicy.IcebergScalpStop(isLong, 100m, .25m, now, received, now.AddMilliseconds(600), scalpTape) is null &&
+        IntradayEntryPolicy.IcebergScalpStop(isLong, 100m, .25m, now, received, now.AddSeconds(6), scalpTape) is null,
+        "scalp rejects future tape and expired iceberg " + isLong);
+    scalpTape[2] = (scalpTape[2].Time, 100m - .5m * side, 2m, 2m * side);
+    Check(IntradayEntryPolicy.IcebergScalpStop(isLong, 100m, .25m, now, received, decision, scalpTape) is null,
+        "scalp rejects a breached level " + isLong);
+    Check(IntradayEntryPolicy.ScalpRiskReady(isLong, 100m + 6m * .25m * side, 100m, .25m, "MNQZ6") &&
+        !IntradayEntryPolicy.ScalpRiskReady(isLong, 100m + 7m * .25m * side, 100m, .25m, "MNQZ6") &&
+        IntradayEntryPolicy.ScalpRiskReady(isLong, 100m + 8m * .25m * side, 100m, .25m, "NQZ6") &&
+        !IntradayEntryPolicy.ScalpRiskReady(isLong, 100m + 9m * .25m * side, 100m, .25m, "NQZ6") &&
+        !IntradayEntryPolicy.ScalpRiskReady(isLong, 100m - .25m * side, 100m, .25m, "MNQZ6"), "scalp stop has a six-tick MNQ cap and preserves the NQ cap " + isLong);
+}
+Check(IntradayEntryPolicy.ScalpQuoteReady(100m, 100.5m, now, now, now, .25m, "MNQZ6") &&
+    IntradayEntryPolicy.ScalpQuoteReady(100m, 100.75m, now, now, now, .25m, "MNQZ6") &&
+    !IntradayEntryPolicy.ScalpQuoteReady(100m, 101m, now, now, now, .25m, "MNQZ6") &&
+    IntradayEntryPolicy.ScalpQuoteReady(100m, 101.25m, now, now, now, .25m, "NQZ6") &&
+    !IntradayEntryPolicy.ScalpQuoteReady(100m, 101.5m, now, now, now, .25m, "NQZ6") &&
+    IntradayEntryPolicy.ScalpQuoteReady(100m, 100.5m, now, now, now, .25m, "ESZ6") &&
+    !IntradayEntryPolicy.ScalpQuoteReady(100m, 100.75m, now, now, now, .25m, "ESZ6") &&
+    !IntradayEntryPolicy.ScalpQuoteReady(100m, 100.5m, now.AddSeconds(-3), now, now, .25m, "MNQZ6"), "scalp quote caps are product-specific and preserve freshness guard");
+var updatedBid = IntradayEntryPolicy.ScalpQuote(99m, now.AddSeconds(-1), (100m, now), now);
+var updatedAsk = IntradayEntryPolicy.ScalpQuote(101m, now.AddSeconds(-1), (100.25m, now), now);
+var futureCallback = IntradayEntryPolicy.ScalpQuote(100m, now, (101m, now.AddSeconds(1)), now);
+var futureSnapshot = IntradayEntryPolicy.ScalpQuote(100m, now.AddSeconds(1), (99m, now), now);
+Check(updatedBid == (100m, now) && updatedAsk == (100.25m, now) &&
+    IntradayEntryPolicy.ScalpQuoteReady(updatedBid.Price, updatedAsk.Price, updatedBid.At, updatedAsk.At, now, .25m, "MNQZ6") &&
+    futureCallback == (100m, now) && futureSnapshot == (99m, now), "scalp selects current bid and ask data and rejects future timestamps");
+Check(IntradayEntryPolicy.ScalpTargetCoversCosts(12, .25m, .5m, 1.18m, 2m) &&
+    IntradayEntryPolicy.ScalpTargetCoversCosts(12, .25m, 1.25m, 4m, 20m) &&
+    !IntradayEntryPolicy.ScalpTargetCoversCosts(12, .25m, 2.5m, 1.18m, 2m), "scalp target must cover observed spread and fees");
+Check(IntradayEntryPolicy.ScalpBreakEvenTriggerR(2m, .25m, 1.18m, 2m) == .5m &&
+    IntradayEntryPolicy.ScalpBreakEvenTriggerR(2m, .25m, 2.5m, 2m) == .75m &&
+    IntradayEntryPolicy.ScalpBreakEvenTriggerR(0m, .25m, 1.18m, 2m) == 0m, "scalp fee-protected stop leaves one tick beyond fees");
+Check(IntradayEntryPolicy.ShouldUseProtectBreakEven(false, 0m, true, true, true, false),
+    "scalp break-even remains enabled under the legacy strategy policy");
+Check(!IntradayEntryPolicy.ShouldUseProtectBreakEven(false, 0m, false, true, true, false) &&
+    !IntradayEntryPolicy.ShouldUseProtectBreakEven(true, 0m, true, true, true, false),
+    "legacy policy and explicit zero-trigger exit policies still suppress break-even where configured");
+Check(IntradayEntryPolicy.ScalpNoProgress(TimeSpan.FromSeconds(20), .5m, .25m) &&
+    !IntradayEntryPolicy.ScalpNoProgress(TimeSpan.FromSeconds(19), .5m, .25m) &&
+    !IntradayEntryPolicy.ScalpNoProgress(TimeSpan.FromSeconds(20), .75m, .25m), "scalp exits only without sufficient post-fill progress");
+
+foreach (var (root, tick, point, maxRisk, contracts) in new[]
+{
+    ("MNQ", .25m, 2m, 25m, 2), ("NQ", .25m, 20m, 25m, 1),
+    ("ES", .25m, 50m, 12m, 1), ("MES", .25m, 5m, 12m, 1),
+    ("GC", .10m, 100m, 20m, 1), ("MGC", .10m, 10m, 20m, 1)
+})
+{
+    var catalog = OPFStrategyV1.Core.Profiles.ProfileCatalog.Select(root + "_0.1", "MNQ_1Contract_Target150_200");
+    var instrument = catalog.InstrumentProfile;
+    var execution = OPFStrategyV1.Core.Profiles.ProfileCatalog.ChartExecutionDefault(instrument);
+    Check(OPFStrategyV1.Core.Profiles.ProfileCatalog.ContractRoot(root + "Z26") == root &&
+        !catalog.UsedInstrumentFallback && instrument.TickSize == tick && instrument.PointValue == point &&
+        instrument.MaxRiskPointsHard == maxRisk && execution.MaxContracts == contracts,
+        root + " chart profile matches the contract");
+    Check(root == "MNQ"
+            ? IntradayEntryPolicy.ScalpRiskReady(true, 100m, 100m - 6m * instrument.TickSize, instrument.TickSize, root + "Z26") &&
+              !IntradayEntryPolicy.ScalpRiskReady(true, 100m, 100m - 7m * instrument.TickSize, instrument.TickSize, root + "Z26")
+            : IntradayEntryPolicy.ScalpRiskReady(true, 100m, 100m - 8m * instrument.TickSize, instrument.TickSize, root + "Z26") &&
+              !IntradayEntryPolicy.ScalpRiskReady(true, 100m, 100m - 9m * instrument.TickSize, instrument.TickSize, root + "Z26"),
+        root + " scalp stop uses its contract tick size and MNQ cap");
+}
+Check(OPFStrategyV1.Core.Profiles.ProfileCatalog.ContractRoot("MCLZ26") == string.Empty, "unsupported contract does not select a profile");
 var longIcebergId = "20261109-1336-Short-727-CrossMarketIcebergOrderFlowReaction-ICE-ICE-NQZ6-6884993374025-20261109133617-MNQZ6-61053c86";
 Check(($"OPF|{longIcebergId}|RUNNER_SL|signal")[..128].Split('|')[2] == "RUNNER_", "reproduce actual truncated runner role at 128 characters");
 foreach (var runner in new[] { false, true })
@@ -23,6 +217,14 @@ foreach (var isLong in new[] { true, false })
     Check(be == expectedBe && exitBars == (path == "BreakawayFvg_Qualified" ? 12 : path == "FailureReverse_RetestFailed" ? 36 : 0),
         "versioned protection and time stop preserved " + path + "/" + isLong);
 }
+Check(EsResponseAlignedBreakoutPolicy.IsDisabledNqShort("NQ", EsResponseAlignedBreakoutPolicy.Path, false), "NQ breakout short is disabled");
+Check(!EsResponseAlignedBreakoutPolicy.IsDisabledNqShort("MNQ", EsResponseAlignedBreakoutPolicy.Path, false) &&
+    !EsResponseAlignedBreakoutPolicy.IsDisabledNqShort("NQ", EsResponseAlignedBreakoutPolicy.Path, true), "NQ breakout disable leaves MNQ and NQ long enabled");
+Check(EsResponseAlignedBreakoutPolicy.MaximumInitialRiskPoints("MNQ", EsResponseAlignedBreakoutPolicy.Path, 50m) == 15m &&
+    EsResponseAlignedBreakoutPolicy.MaximumInitialRiskPoints("NQ", EsResponseAlignedBreakoutPolicy.Path, 50m) == 50m &&
+    EsResponseAlignedBreakoutPolicy.MaximumInitialRiskPoints("MNQ", "ESExpectedMoveExpansion", 50m) == 50m, "MNQ breakout initial risk cap is path and product scoped");
+Check(EsResponseAlignedBreakoutPolicy.BreakEvenTriggerR("MNQ", EsResponseAlignedBreakoutPolicy.Path, .75m) == .5m &&
+    EsResponseAlignedBreakoutPolicy.BreakEvenTriggerR("NQ", EsResponseAlignedBreakoutPolicy.Path, .75m) == .75m, "MNQ breakout break-even trigger is earlier without changing NQ");
 foreach (var path in new[] { "ESResponseAlignedBreakout", "ESWallRejectionReversal", "ESExpectedMoveExpansion", "ESGammaConcentrationResponse", "CrossMarketIcebergOrderFlowReaction" })
 {
     Check(ProfitLockPolicy.TryGet(path, 0, out var stage1) && stage1.TriggerR == 1m && stage1.LockR == .25m, path + " stage1");
@@ -156,21 +358,28 @@ Check(IntradayEntryPolicy.BreakoutChase(true, 110.5m, 83m, 100m, 17.25m) == "Cro
 Check(IntradayEntryPolicy.BreakoutChase(false, 100m, 125m, 100m, 17.25m) == "CrossMarketRiskExpanded", "risk expansion without price chase rejected");
 Check(IntradayEntryPolicy.BreakoutChase(false, 99m, 117m, 100m, 17.25m) is null, "near-anchor entry remains eligible");
 Check(IntradayEntryPolicy.BreakoutChase(false, 100m, 117m, 100m, 17.25m) is null, "retest near original anchor remains eligible");
-Check(IntradayEntryPolicy.EvidenceSize(false, false, true, 3m) == (1, 1m), "one independent evidence axis uses base size");
-Check(IntradayEntryPolicy.EvidenceSize(true, true, false, 3m) == (2, 2m), "two orthogonal evidence axes increase size");
-Check(IntradayEntryPolicy.EvidenceSize(true, true, true, 3m) == (3, 3m), "three orthogonal evidence axes reach three-contract tier");
-Check(IntradayEntryPolicy.EvidenceSize(true, true, true, 1m) == (3, 1m), "configured per-product cap bounds evidence tier");
+Check(IntradayEntryPolicy.EvidenceScore(false, false, true) == 1, "evidence score remains informational");
+Check(IntradayEntryPolicy.EvidenceScore(true, true, true) == 3, "evidence score does not select order quantity");
+Check(IntradayEntryPolicy.AvailableConfiguredEntryQuantity(1m, 1m, 0m) == 1m, "one-contract panel setting opens one");
+Check(IntradayEntryPolicy.AvailableConfiguredEntryQuantity(1m, 2m, 0m) == 1m, "evidence cannot raise one-contract panel setting");
+Check(IntradayEntryPolicy.AvailableConfiguredEntryQuantity(1m, 1m, 1m) == 0m, "one-contract panel blocks a second slot");
+Check(IntradayEntryPolicy.AvailableConfiguredEntryQuantity(2m, 2m, 1m) == 1m, "two-contract panel only allows remaining total exposure");
+Check(IntradayEntryPolicy.AvailableConfiguredEntryQuantity(2m, 2m, 2m) == 0m, "panel total exposure is a hard cap");
 var eventKey = "acct|NQZ6|False|ES_EVENT_KEY:Long|touch|Put";
-Check(IntradayEntryPolicy.ProductQuantityLimit("NQZ6") == 1m, "NQ contract suffix cap is one");
-Check(IntradayEntryPolicy.ProductQuantityLimit("mnqz6") == 2m, "MNQ cap is two with case insensitive suffix");
-Check(IntradayEntryPolicy.EvidenceSize(true, true, true, IntradayEntryPolicy.ProductQuantityLimit("NQZ6")) == (3, 1m), "NQ strongest evidence cannot exceed one");
-Check(IntradayEntryPolicy.EvidenceSize(true, true, true, IntradayEntryPolicy.ProductQuantityLimit("MNQZ6")) == (3, 2m), "MNQ strongest evidence cannot exceed two");
-Check(IntradayEntryPolicy.AvailableEntryQuantity("NQZ6", 3m, 0m) == 1m, "final NQ submission clamps to one");
-Check(IntradayEntryPolicy.AvailableEntryQuantity("MNQZ6", 3m, 0m) == 2m, "final MNQ submission clamps to two");
-Check(IntradayEntryPolicy.AvailableEntryQuantity("NQZ6", 1m, 1m) == 0m, "NQ second slot cannot exceed held cap");
-Check(IntradayEntryPolicy.AvailableEntryQuantity("MNQZ6", 2m, 1m) == 1m, "MNQ second slot uses remaining single contract");
-Check(IntradayEntryPolicy.AvailableEntryQuantity("MNQZ6", 2m, 3m) == 0m, "legacy over-cap position cannot add");
 Check(PhysicalEventExecutionDedup.TryClaim(eventKey, now), "first strategy claims physical event");
+var nqScope = PhysicalEventExecutionDedup.ContractScope("sim", "NQZ6", false);
+var mnqScope = PhysicalEventExecutionDedup.ContractScope("sim", "MNQZ6", false);
+Check(PhysicalEventExecutionDedup.TryClaim(mnqScope + "|ES_EVENT_KEY:shared", now) &&
+    PhysicalEventExecutionDedup.TryClaim(nqScope + "|ES_EVENT_KEY:shared", now) &&
+    !PhysicalEventExecutionDedup.TryClaim(nqScope + "|ES_EVENT_KEY:shared", now), "shared ES event executes independently in MNQ and NQ, once per contract");
+Check(IntradayEntryPolicy.ScalpQuoteTime(100m, now, (99.75m, now), now) == now &&
+    IntradayEntryPolicy.ScalpQuoteTime(100m, default, (99.75m, now), now) == default,
+    "current quote uses its own timestamp and never borrows a mismatched callback timestamp");
+Check(IntradayEntryPolicy.IcebergScalpStop(true, inferredLong.Price, .1m, inferredLong.AttackTime, now.AddMilliseconds(720),
+    now.AddMilliseconds(750), afterRefill, refilledAt: inferredLong.RefilledAt) == 3619.7m &&
+    IntradayEntryPolicy.IcebergScalpStop(true, inferredLong.Price, .1m, inferredLong.AttackTime, now.AddMilliseconds(720),
+        now.AddMilliseconds(710), afterRefill, refilledAt: inferredLong.RefilledAt) is null,
+    "refill reaction uses exchange event time but cannot trigger before confirmation receipt");
 Check(!PhysicalEventExecutionDedup.TryClaim(eventKey, now.AddSeconds(1)), "same account and event cannot submit twice");
 PhysicalEventExecutionDedup.Release(eventKey);
 Check(PhysicalEventExecutionDedup.TryClaim(eventKey, now.AddSeconds(2)), "aborted preflight releases event claim for later attempt");
@@ -236,12 +445,6 @@ Check(shortFill.Low == 99m && shortFill.High == 100m, "short entry-bar pre-fill 
 Check(counterShort.RetestConfirmed && counterLong.RetestConfirmed, "both directions record confirmed retest");
 counterShort.Observe(101m, .25m, now.AddSeconds(5));
 Check(!counterShort.RetestConfirmed, "failed structure clears retest sizing permission");
-Check(IntradayEntryPolicy.IcebergQuantity(2m, true, true, 14.5m, 43.5m, 2m) == 2m, "retested aligned low-risk MNQ may use two contracts");
-Check(IntradayEntryPolicy.IcebergQuantity(2m, false, true, 14.5m, 43.5m, 2m) == 1m, "0713 unretested pursuit cannot receive two contracts");
-Check(IntradayEntryPolicy.IcebergQuantity(2m, true, false, 26.5m, 34.5m, 2m) == 1m, "0525 mixed higher frames reduce quantity");
-Check(IntradayEntryPolicy.IcebergQuantity(2m, true, true, 26m, 60m, 2m) == 1m, "two-contract dollar risk above 100 reduces quantity");
-Check(IntradayEntryPolicy.IcebergQuantity(2m, true, true, 20m, 30m, 2m) == 1m, "wide ATR risk reduces quantity");
-Check(IntradayEntryPolicy.IcebergQuantity(1m, true, true, 5m, 30m, 20m) == 1m, "NQ one-contract cap remains");
 var frames219 = new Dictionary<string, CompletedFrame>();
 foreach (var name in new[] { "15M", "1H", "4H" }) frames219[name] = new(name, now, 110m, 90m, 100m, -5m, 4);
 Check(IntradayEntryPolicy.IcebergTrendAligned(false, frames219), "short higher frames align");

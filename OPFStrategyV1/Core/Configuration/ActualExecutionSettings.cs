@@ -9,7 +9,6 @@ public sealed record ActualExecutionSettings(
     string ExecutionMode,
     string ActualExecutionPaths,
     bool ActualAllowResearchPaths,
-    decimal ActualOrderQuantity,
     decimal ActualTargetR,
     int ActualMaxTradesPerDay,
     decimal ActualDailyLossLimitDollars,
@@ -55,7 +54,6 @@ public sealed record ActualExecutionSettings(
             ExecutionMode: "ManualAlert",
             ActualExecutionPaths: "BreakawayFvg_Qualified|FailureReverse_RetestFailed|ESResponseAlignedBreakout|ESWallRejectionReversal|ESExpectedMoveExpansion|ESGammaConcentrationResponse|CrossMarketIcebergOrderFlowReaction",
             ActualAllowResearchPaths: false,
-            ActualOrderQuantity: 1m,
             ActualTargetR: 1.5m,
             ActualMaxTradesPerDay: 0,
             ActualDailyLossLimitDollars: 200m,
@@ -90,7 +88,7 @@ public sealed record ActualExecutionSettings(
     public static ActualExecutionSettings LoadOrCreateDefault(out string path, out string status)
     {
         var root = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        var directory = Path.Combine(root, "ATAS", "StrategyConfigs");
+        var directory = Path.Combine(root, OPFStrategyV1.Core.Versions.StrategyVersions.PlatformDataDirectory, "StrategyConfigs");
         Directory.CreateDirectory(directory);
         path = Path.Combine(directory, "OPFStrategyV1_actual_execution.json");
 
@@ -141,7 +139,6 @@ public sealed record ActualExecutionSettings(
         return settings with
         {
             ActualExecutionPaths = MergeExecutionPaths(settings.ActualExecutionPaths, fallback.ActualExecutionPaths),
-            ActualOrderQuantity = settings.ActualOrderQuantity <= 0m ? fallback.ActualOrderQuantity : settings.ActualOrderQuantity,
             ActualTargetR = settings.ActualTargetR <= 0m ? fallback.ActualTargetR : settings.ActualTargetR,
             ActualMaxTradesPerDay = settings.ActualMaxTradesPerDay < 0 ? fallback.ActualMaxTradesPerDay : settings.ActualMaxTradesPerDay,
             ActualDailyLossLimitDollars = settings.ActualDailyLossLimitDollars <= 0m ? fallback.ActualDailyLossLimitDollars : settings.ActualDailyLossLimitDollars,
@@ -174,6 +171,8 @@ public sealed record ActualExecutionSettings(
 
     private static string NormalizeExecutionMode(string? executionMode, bool enableActualOrders, bool manualAlertEnabled)
     {
+        if (string.Equals(executionMode, "Disabled", StringComparison.OrdinalIgnoreCase))
+            return "Disabled";
         if (string.Equals(executionMode, "Auto", StringComparison.OrdinalIgnoreCase))
             return "Auto";
         if (string.Equals(executionMode, "ManualAlert", StringComparison.OrdinalIgnoreCase))

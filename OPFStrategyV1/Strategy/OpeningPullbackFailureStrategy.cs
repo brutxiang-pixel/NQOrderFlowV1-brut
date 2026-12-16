@@ -27,6 +27,9 @@ using static OPFStrategyV1.Strategy.EntryExitPolicyParameters;
 
 namespace OPFStrategyV1.Strategy;
 
+#if OPF_ATAS_X
+[DisplayName("OpeningPullbackFailureStrategy (" + StrategyVersions.StrategyVersion + ")")]
+#endif
 public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
 {
     private static readonly HttpClient FeishuHttpClient = new();
@@ -52,6 +55,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
     private const decimal PrimaryBreakawayMinSetupQualityV223 = 88m;
     private const decimal PrimaryBreakawayMinRiskPointsV223 = 12m;
     private const int PartialEntryFinalizeDelayMs = 250;
+    private const int ScalpIocRemainderCancelDelayMs = 250;
     private const decimal AggressiveExpansionV164MaxRiskPoints = 25m;
     private const decimal AggressiveExpansionV164TargetR = 3m;
     private const decimal DynamicExpansionV168TargetR = 2.5m;
@@ -90,8 +94,6 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
     private static readonly TimeZoneInfo BeijingTimeZone = TimeZoneInfo.FindSystemTimeZoneById("China Standard Time");
     private const string ReplayStopExitRole = "SESSION_FLATTEN";
     private const int RichBoundaryBackfillBars = 72;
-    private const string SignificantZoneFirstTouchLongPath = "SignificantZoneFirstTouchLong";
-    private const string SignificantZoneFirstTouchShortPath = "SignificantZoneFirstTouchShort";
     private const decimal FailureReversePreEntryWideShortMinPenetrationR = 0.25m;
     private readonly IZoneDetector _zoneDetector = new FvgZoneDetector(
         minGapPoints: 0.50m,
@@ -117,8 +119,6 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
     private readonly List<PendingConfirmedRetrace> _pendingConfirmedRetraces = new();
     private readonly List<PendingFailureReverseRetest> _pendingFailureReverseRetests = new();
     private readonly List<PendingFailureReversePreEntryWideShort> _pendingFailureReversePreEntryWideShorts = new();
-    private readonly SignificantZoneFirstTouchEngine _significantZoneFirstTouchEngine = new();
-    private readonly List<PendingSignificantZoneFirstTouch> _pendingSignificantZoneFirstTouches = new();
     private readonly object _pendingProtectedSecondarySyncV216 = new();
     private PendingProtectedSecondaryV216? _pendingProtectedSecondaryV216;
     private readonly List<ResearchTracker> _researchTrackers = new();
@@ -228,6 +228,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
     private DateTime _nextAccountConnectorResolutionUtc;
     private DateTime? _lastLiveCalculationUtc;
     private DateTime _nextCompletedProtectionAuditUtc;
+    private DateTime _nextPendingExitReconcileUtc;
     private bool _latencyGateActive;
     private DateTime? _latencyHealthySinceUtc;
     private bool _orphanPositionFlattenPending;
@@ -248,17 +249,56 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         decimal RegimeScore,
         string ZoneType);
 
+#if OPF_ATAS_X
+    [Category("OPF Profile")]
+    [DisplayName("Strategy Version")]
+    [ReadOnly(true)]
+    public string BuildVersion => StrategyVersions.StrategyVersion;
+#endif
+
     [Category("OPF Profile")]
     [DisplayName("Instrument Profile")]
     public string InstrumentProfileName { get; set; } = "MNQ_0.1";
 
     [Category("OPF Profile")]
     [DisplayName("Execution Profile")]
-    public string ExecutionProfileName { get; set; } = "MNQ_1Contract_Target150_200";
+    public string ExecutionProfileName { get; set; } = "Auto";
 
     [Category("OPF Research")]
     [DisplayName("Enable Research Logging")]
     public bool EnableResearchLogging { get; set; } = true;
+
+    [Category("OPF TrappedZone")]
+    [DisplayName("Enable TrappedZone Recording")]
+    [Description("TrappedZone aggregation/recording/backfill only. Never affects orders, stops, targets or gates.")]
+    public bool EnableTrappedZoneRecording { get; set; } = true;
+
+    [Category("OPF TrappedZone")]
+    [DisplayName("Show TrappedZones")]
+    public bool ShowTrappedZones { get; set; } = true;
+
+    [Category("OPF TrappedZone")]
+    [DisplayName("TrappedZone Backfill Sessions")]
+    public int TzBackfillSessions { get; set; } = 5; // 2.41 默认回填 5 个 session（Qian 确认 1，上限 10 不变）
+
+    [Category("OPF TrappedZone")]
+    [DisplayName("TrappedZone Draw Expired")]
+    public bool TzDrawExpired { get; set; } = false; // 2.46 默认不画失效/过期/耗尽区（Qian 确认：失效区是噪音大头；手动开则淡灰截断至关闭 bar）
+
+    [Category("OPF TrappedZone")]
+    [DisplayName("TrappedZone Show Only Important")]
+    [Description("2.46 display final: closed zones hidden (TzDrawExpired default off), established solid + candidates dashed faint, structural lines only nearest 4 above + 4 below current price (swing prominence >=1 ATR or session extreme, resonant brighter). Recording unchanged. Off restores 2.42 drawing (everything full-width, all structural lines; closed zones still follow TzDrawExpired).")]
+    public bool TzShowOnlyImportant { get; set; } = true; // 2.46 默认定版显示（Qian 确认；关=2.42 全宽画法）
+
+    [Category("OPF TrappedZone")]
+    [DisplayName("TrappedZone Show Fortune Line")]
+    [Description("2.51: fortune line = single purple width-3 horizontal at the most important structural level of the current session (resonance first, then prominence, nearest on tie); other structural lines width 1. Drawing only.")]
+    public bool TzShowFortuneLine { get; set; } = true; // 2.51 发财线=本 session 最重要结构位紫色横线只一条（Qian 定版）
+
+    [Category("OPF TrappedZone")]
+    [DisplayName("标签显示过滤")]
+    [Description("2.75 显示过滤（Qian 确认）：1星及以上=全部星级反转标签；2星及以上=只画★★★/★★；3星=只画★★★；所有指标=全部星级+突破/延续。突破/延续视为2星级（3星档不显示，其余档显示）。纯绘制过滤，信号判定与日志记录不变。")]
+    public TzLabelDisplayFilter TzLabelFilter { get; set; } = TzLabelDisplayFilter.二星及以上; // 2.75 默认 2 星及以上（Qian 确认）
 
     [Category("OPF HUD")]
     [DisplayName("Show Research HUD")]
@@ -288,11 +328,16 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
 
     [Category("OPF HUD")]
     [DisplayName("Actual Line Lookback Bars")]
+    [Browsable(false)]
     public int ActualLineLookbackBars { get; set; } = 40;
 
     [Category("OPF HUD")]
     [DisplayName("Actual Max Visible Orders")]
+    [Browsable(false)]
     public int ActualMaxVisibleOrders { get; set; } = 3;
+
+    private const int HistoricalOrderLookback = 0;
+    private const int VisibleOrderLimit = int.MaxValue;
 
     [Category("OPF Execution")]
     [DisplayName("Enable Actual Orders")]
@@ -334,6 +379,8 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
     [DisplayName("Zone Behavior Ledger Data Collection Only")]
     public bool ZoneBehaviorLedgerDataOnly { get; set; }
 
+    private decimal ConfiguredExecutionQuantity => Math.Max(0m, ReplayOrderQuantity);
+
     private bool ActualOrdersEnabled => EnableReplayOrders && !RichBarDataCollectionOnly && !MicrostructureAuditCollectionOnly && !FootprintDataCollectionOnly && !SweepReclaimDataCollectionOnly && !ZoneBehaviorLedgerDataOnly && !MarketExecutionTapeDataOnly && !CandidateScenarioTapeDataOnly;
 
     [Category("OPF Execution")]
@@ -345,8 +392,9 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
     public bool ReplayAllowResearchPaths { get; set; } = false;
 
     [Category("OPF Execution")]
-    [DisplayName("Actual Order Quantity")]
-    public decimal ReplayOrderQuantity { get; set; } = 2m;
+    [DisplayName("Actual Order Quantity (Contracts)")]
+    [Description("Maximum total open quantity for all strategy paths. Default 1; MNQ set to 1 cannot add a second contract.")]
+    public decimal ReplayOrderQuantity { get; set; } = 1m;
 
     [Category("OPF Execution")]
     [DisplayName("Actual Target R")]
@@ -410,6 +458,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         _decisionTapeTurnSequence = 0;
         _decisionTapeTurnDirection = 0;
 
+        var chartAuto = EnableReplayOrders;
         EnableReplayOrders = false;
         _snapshot = null;
         ActualExecutionSettings actualExecutionSettings;
@@ -428,7 +477,11 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             return;
         }
         ApplyActualExecutionSettings(actualExecutionSettings);
-        ReplayOrderQuantity = 1m;
+        EnableReplayOrders = chartAuto && actualExecutionSettings.ExecutionMode != "Disabled";
+#if !OPF_ATAS_X
+        EnableReplayOrders &= actualExecutionSettings.EnableActualOrders;
+#endif
+        _manualAlertEnabled = !EnableReplayOrders && actualExecutionSettings.ManualAlertEnabled;
         ApplyRunMode(actualExecutionSettings.RunMode);
         ApplyChartExecutionModeOverride();
         InitializeMicrostructureAudit();
@@ -437,14 +490,16 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         InitializeZoneBehaviorLedger();
         InitializeMarketExecutionTape();
 
-        var resolvedExecutionProfileName = ResolveExecutionProfileName(actualExecutionSettings);
-        var chartRoot = System.Text.RegularExpressions.Regex.Match(Security?.Code ?? string.Empty,
-            @"^(MNQ|MES|NQ|ES)(?=$|[^A-Z]|[FGHJKMNQUVXZ][0-9])", System.Text.RegularExpressions.RegexOptions.IgnoreCase).Value.ToUpperInvariant();
+        var chartRoot = ProfileCatalog.ContractRoot(Security?.Code);
         if (chartRoot.Length > 0) InstrumentProfileName = chartRoot + "_0.1";
         _esOptionsChartRoot = chartRoot;
-        // Phase one: the ES chart supplies options context; only NQ/MNQ charts trade.
-        if (IsEsOptionsSource) EnableReplayOrders = false;
-        var profileSelection = ProfileCatalog.Select(InstrumentProfileName, resolvedExecutionProfileName);
+        if (chartRoot.Length == 0) EnableReplayOrders = false;
+        var resolvedExecutionProfileName = ResolveExecutionProfileName(actualExecutionSettings);
+        var useChartDefault = chartRoot.Length > 0 && (string.Equals(resolvedExecutionProfileName, "Auto", StringComparison.OrdinalIgnoreCase) ||
+            !resolvedExecutionProfileName.StartsWith(chartRoot + "_", StringComparison.OrdinalIgnoreCase));
+        var profileSelection = ProfileCatalog.Select(InstrumentProfileName, useChartDefault ? "MNQ_1Contract_Target150_200" : resolvedExecutionProfileName);
+        if (useChartDefault)
+            profileSelection = profileSelection with { ExecutionProfile = ProfileCatalog.ChartExecutionDefault(profileSelection.InstrumentProfile), RequestedExecutionProfileName = resolvedExecutionProfileName };
         _snapshot = ConfigSnapshot.Create(
             profileSelection,
             actualExecutionConfigPath,
@@ -456,7 +511,8 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
                 ExecutionMode = ActualOrdersEnabled ? "Auto" : _manualAlertEnabled ? "ManualAlert" : "Disabled",
                 ActualExecutionPaths = ReplayExecutionPath
             }, LiveAccountScope.FromPortfolio(Portfolio));
-        RestoreHistoricalSignificantZones();
+        InitializeTrappedZones();
+        InitializeMnqPanel();
 
         if (EnableResearchLogging)
         {
@@ -630,7 +686,6 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         _manualAlertEnabled = settings.ManualAlertEnabled;
         ReplayExecutionPath = settings.ActualExecutionPaths;
         ReplayAllowResearchPaths = settings.ActualAllowResearchPaths;
-        ReplayOrderQuantity = settings.ActualOrderQuantity;
         ReplayTargetR = settings.ActualTargetR;
         ReplayMaxTradesPerDay = settings.ActualMaxTradesPerDay;
         _actualDailyLossLimitDollars = settings.ActualDailyLossLimitDollars;
@@ -895,7 +950,6 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
     protected override void OnStopped()
     {
         _isStoppingActualExecution = true;
-        _pendingSignificantZoneFirstTouches.Clear();
         _pendingFailureReversePreEntryWideShorts.Clear();
         ProcessClosedBar(_lastSeenBar);
         ClearPendingProtectedSecondaryV216("StrategyStopped");
@@ -909,6 +963,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         FlushMicrostructureAudit();
         _researchLogger?.FlushMicrostructureAudit();
         FlushFootprintCollection();
+        FlushTrappedZones();
         _researchLogger?.FlushFootprintFeatures();
         FinalizeSweepReclaimCollection();
         _researchLogger?.FlushSweepReclaim();
@@ -922,6 +977,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         _researchLogger?.FlushKnnShadowDecisions();
         FlushRichBarFeatures();
         _researchLogger?.FlushRichBarFeatures();
+        DisposeMnqPanel();
         UnsubscribeConnectorEvents();
         DisposeIntradayContext();
         DisposeEsOptionsProxy();
@@ -930,6 +986,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
 
     protected override void OnCalculate(int bar, decimal value)
     {
+        TryAutoStartFromFlag();
         if (_snapshot is null)
             return;
         if (bar == CurrentBar - 1 && _snapshot is not null)
@@ -948,6 +1005,11 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             }
             ScheduleProtectionCleanupIfNeeded("CompletedTradeAudit");
         }
+        if (ActualOrdersEnabled && bar == CurrentBar - 1 && DateTime.UtcNow >= _nextPendingExitReconcileUtc)
+        {
+            _nextPendingExitReconcileUtc = DateTime.UtcNow.AddSeconds(1);
+            SchedulePendingLiveExitReconciliationsV221();
+        }
         CaptureDecisionTapeMarketTurn(bar, value);
         var isNewBar = bar > _lastSeenBar;
         _lastSeenBar = Math.Max(_lastSeenBar, bar);
@@ -965,8 +1027,6 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         ProcessClosedBar(bar - 1);
         if (bar == CurrentBar - 1)
             TryExecuteStartupTestOrder(bar);
-        if (isNewBar)
-            TryActivateSignificantZoneFirstTouches(bar);
         if (bar == CurrentBar - 1)
             EvaluateIntradayEntries(bar, value);
         if (bar == CurrentBar - 1 && _lastResearchCandle is { } hudCandle &&
@@ -1094,7 +1154,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
 
         UpdateSweepReclaimCollection(current);
         UpdateZoneBehaviorLedger(current, zones, zoneLifecycleEvents);
-        UpdateSignificantZones(current, regime, zones);
+        UpdateTrappedZonesOnClosedBar(current);
         UpdateGexIntradayRefresh(current);
         EvaluateEsCrossMarketPaths(current);
 
@@ -1168,7 +1228,8 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         if (ShowArchivedHistoricalOrders)
             DrawArchivedHistoricalExecutionLines(context);
 
-        DrawSignificantZones(context);
+        DrawTrappedZones(context);
+        DrawMnqPanelState(context);
 
         if (ShowResearchHud)
         {
@@ -1203,6 +1264,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
     protected override void OnNewMyTrade(MyTrade myTrade)
     {
         base.OnNewMyTrade(myTrade);
+        MnqPanelOnTrade(myTrade);
         if (!ActualOrdersEnabled)
             return;
 
@@ -1379,7 +1441,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         }
 
         MarkProtectiveExitCallbackPendingV187(execution, role, order, source);
-        if (execution.ExitCompleted && IsWorkingExecutionOrder(order) &&
+        if ((execution.ExitCompleted || execution.EmergencyFlattenSubmitted && IsProtectiveExitRole(role)) && IsWorkingExecutionOrder(order) &&
             (IsProtectiveExitRole(role) || role == "ENTRY"))
         {
             execution.ProtectionCleanupDone = false;
@@ -1388,6 +1450,12 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         }
 
         LogExecutionInfo($"EXEC_ORDER_ATTACH src={source} trade={tradeId} role={role} state={order.State} ext={order.ExtId} type={order.Type} dir={order.Direction} price={order.Price:0.########} trig={order.TriggerPrice:0.########} unfilled={order.Unfilled:0.########} qty={order.QuantityToFill:0.########}");
+        if (role == "ENTRY" && EntryOrderLifecyclePolicy.ShouldCancelIocRemainder(
+                execution.ResearchPath, order.State.ToString(), execution.EntryFilledQty, order.Unfilled, execution.ExitCompleted))
+            ScheduleScalpIocRemainderCancel(execution, order);
+        if (role == "ENTRY" && execution.ResearchPath == IntradayEntryPolicy.IcebergAbsorptionScalpPath &&
+            _lastResearchCandle is { } current && IsStaleUnfilledEntry(execution, current.Bar))
+            ScheduleStaleUnfilledEntryAbortIfNeeded(execution, current);
         if (IsFailedOrderState(order.State.ToString()))
         {
             var eventName = IsExpectedOcoSiblingInactive(order)
@@ -2294,18 +2362,12 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         if (sameBarReasons.Length > 0 && !IsDailyVolumeSameBarTargetOnlyAllowed(signal, researchPath, sameBarReasons))
             return Reject(sameBarReasons);
 
-        if (_actualDailyLossLimitDollars > 0m && _liveAccountDailyNetPnlDollars <= -_actualDailyLossLimitDollars)
-            return Reject($"LiveDailyLoss:net={_liveAccountDailyNetPnlDollars:0.##},limit={_actualDailyLossLimitDollars:0.##}");
-        if (signal.Side == TradeSide.Long && IsWeeklyLongLossGateActive(out var weeklyReason))
-            return Reject(weeklyReason);
         if (ReplayMaxTradesPerDay > 0 && _replayTradesToday >= ReplayMaxTradesPerDay)
             return Reject($"DailyTradeLimit:max={ReplayMaxTradesPerDay}");
 
         var profile = _snapshot.ExecutionProfile;
         if (profile.StopAfterDailyTarget && profile.DailyTargetDollars > 0m && _replayDailyPnlDollars >= profile.DailyTargetDollars)
             return Reject($"DailyTarget:pnl={_replayDailyPnlDollars:0.##},target={profile.DailyTargetDollars:0.##}");
-        if (profile.DailyLossLimitDollars > 0m && _replayDailyPnlDollars <= -profile.DailyLossLimitDollars)
-            return Reject($"DailyLoss:pnl={_replayDailyPnlDollars:0.##},lossLimit={profile.DailyLossLimitDollars:0.##}");
         if (ReplayUseFullLossGuard && profile.MaxFullLossTradesPerDay > 0 && _replayFullLossTradesToday >= profile.MaxFullLossTradesPerDay)
             return Reject($"FullLossLimit:fullLosses={_replayFullLossTradesToday},max={profile.MaxFullLossTradesPerDay}");
         if (ReplayUseConsecutiveLossGuard && profile.MaxConsecutiveLossesPerDay > 0 && _replayConsecutiveLossesToday >= profile.MaxConsecutiveLossesPerDay)
@@ -2317,7 +2379,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         if (activeExecutions.Count == 1)
         {
             var primary = activeExecutions[0];
-            var quantity = EvidenceSizedExecutionQuantity(signal, researchPath, entryCandle.Time);
+            var quantity = ConfiguredExecutionQuantity;
             var combinedRisk = primary.InitialRiskPoints * _snapshot.InstrumentProfile.PointValue * RemainingExecutionQuantity(primary) +
                 risk * _snapshot.InstrumentProfile.PointValue * quantity;
             if (primary.Side != signal.Side)
@@ -3025,6 +3087,8 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         bool allowDelayedExpansion = true,
         bool submitReplayExecution = true)
     {
+        CaptureV5PathAudit(signal.SignalId, researchPath, signal.Side, entryCandle,
+            "Tracked", string.Empty, stop, risk, stage: "ResearchTracker");
         var entry = entryCandle.Close;
         var reward = EstimateReward(signal, researchPath, entry, risk);
         var estimatedRr = reward.Points <= 0m ? 0m : Math.Round(reward.Points / risk, 4);
@@ -3189,75 +3253,6 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         return candle with { High = candle.Open, Low = candle.Open, Close = candle.Open };
     }
 
-    private void TryQueueSignificantZoneFirstTouch(SignificantZone zone, OpfCandle candle, RegimeResult regime)
-    {
-        if (_snapshot is null || _pendingSignificantZoneFirstTouches.Any(x => x.Entry.ZoneId == zone.ZoneId))
-            return;
-
-        var low = Math.Min(zone.InnerBoundary, zone.OuterBoundary);
-        var high = Math.Max(zone.InnerBoundary, zone.OuterBoundary);
-        if (candle.High < low || candle.Low > high)
-            return;
-
-        var participation = CaptureSignificantZoneParticipation(candle, low, high);
-        var evaluation = _significantZoneFirstTouchEngine.Evaluate(zone, candle, participation.HasObservedTrades);
-        if (evaluation.Outcome != SignificantZoneFirstTouchOutcome.Confirmed || evaluation.Entry is null)
-            return;
-
-        var score = zone.Side == TradeSide.Long ? regime.BullTrendScore : regime.BearTrendScore;
-        var signal = new CandidateSignal(
-            $"{candle.Time:yyyyMMdd-HHmm}-SZFT-{candle.Bar:000000}-{zone.ZoneId}",
-            _snapshot.SnapshotId,
-            candle.Time,
-            candle.Bar,
-            zone.Side,
-            SetupType.TrendPullback,
-            SignalStage.Confirmed,
-            null,
-            score,
-            score,
-            new[] { $"SignificantZoneFirstTouch:{zone.ZoneId}", evaluation.Reason });
-        _pendingSignificantZoneFirstTouches.Add(new PendingSignificantZoneFirstTouch(signal, evaluation.Entry));
-        _researchLogger?.AppendInfo(_snapshot.SnapshotId, candle.Bar, candle.Time, $"SIGNIFICANT_ZONE_FIRST_TOUCH_QUEUED zone={zone.ZoneId} side={zone.Side} nextBar={evaluation.Entry.NextEntryBar} stop={evaluation.Entry.InitialStop:0.########}");
-        var queuedPath = zone.Side == TradeSide.Long ? SignificantZoneFirstTouchLongPath : SignificantZoneFirstTouchShortPath;
-        // Gate0: shadow GEX audit only — does not change queue eligibility or later order path.
-        AuditGexCandidate(signal, candle, queuedPath, "Queued");
-    }
-
-    private void TryActivateSignificantZoneFirstTouches(int bar)
-    {
-        if (_snapshot is null || _pendingSignificantZoneFirstTouches.Count == 0)
-            return;
-
-        var entryCandle = CurrentBarOpenCandleV208(bar);
-        if (entryCandle is null)
-            return;
-
-        for (var i = _pendingSignificantZoneFirstTouches.Count - 1; i >= 0; i--)
-        {
-            var pending = _pendingSignificantZoneFirstTouches[i];
-            if (bar < pending.Entry.NextEntryBar)
-                continue;
-
-            _pendingSignificantZoneFirstTouches.RemoveAt(i);
-            if (bar != pending.Entry.NextEntryBar)
-                continue;
-
-            var signal = pending.Signal with { Time = entryCandle.Time, Bar = entryCandle.Bar };
-            var path = signal.Side == TradeSide.Long ? SignificantZoneFirstTouchLongPath : SignificantZoneFirstTouchShortPath;
-            // Gate0: shadow GEX audit on activate — logging only; never HardSkip from tags.
-            AuditGexCandidate(signal, entryCandle, path, "Activated");
-            var risk = Math.Abs(entryCandle.Open - pending.Entry.InitialStop);
-            if (risk <= 0m)
-            {
-                AppendExecutionDecision(signal, entryCandle, "Skip", "FirstTouchInvalidRisk", path, pending.Entry.InitialStop, risk);
-                continue;
-            }
-
-            TrySubmitReplayExecution(signal, entryCandle, path, pending.Entry.InitialStop, risk, allowDelayedExpansion: false);
-        }
-    }
-
     private void TrySubmitReplayExecution(
         CandidateSignal signal,
         OpfCandle entryCandle,
@@ -3399,20 +3394,8 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         }
         if (!isDeferredContinuation && switchPreflightPassed is null)
             StartShadowTradeTracking(signal, entryCandle, researchPath, stop, risk);
-        var requestedQty = EvidenceSizedExecutionQuantity(signal, researchPath, entryCandle.Time);
-        if (_actualDailyLossLimitDollars > 0m && _liveAccountDailyNetPnlDollars <= -_actualDailyLossLimitDollars)
-        {
-            var reason = $"LiveDailyLoss:net={_liveAccountDailyNetPnlDollars:0.##},limit={_actualDailyLossLimitDollars:0.##}";
-            AppendExecutionDecision(signal, entryCandle, "Skip", reason, researchPath, stop, risk);
-            AppendExecutionEvent(signal, string.Empty, entryCandle, "SKIP_LIVE_DAILY_LOSS", "-", researchPath, entryCandle.Close, 0m, reason);
-            return;
-        }
-        if (signal.Side == TradeSide.Long && IsWeeklyLongLossGateActive(out var weeklyLongLossReason))
-        {
-            AppendExecutionDecision(signal, entryCandle, "Skip", weeklyLongLossReason, researchPath, stop, risk);
-            AppendExecutionEvent(signal, string.Empty, entryCandle, "SKIP_WEEKLY_LONG_LOSS_V219", "-", researchPath, entryCandle.Close, 0m, weeklyLongLossReason);
-            return;
-        }
+        var scalp = researchPath == IntradayEntryPolicy.IcebergAbsorptionScalpPath;
+        var requestedQty = ConfiguredExecutionQuantity;
         if (ReplayMaxTradesPerDay > 0 && _replayTradesToday >= ReplayMaxTradesPerDay)
         {
             AppendExecutionDecision(signal, entryCandle, "Skip", $"DailyTradeLimit:max={ReplayMaxTradesPerDay}", researchPath, stop, risk);
@@ -3424,12 +3407,6 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         {
             AppendExecutionDecision(signal, entryCandle, "Skip", $"DailyTarget:pnl={_replayDailyPnlDollars:0.##},target={executionProfile.DailyTargetDollars:0.##}", researchPath, stop, risk);
             AppendExecutionEvent(signal, string.Empty, entryCandle, "SKIP_DAILY_TARGET", "-", researchPath, entryCandle.Close, 0m, $"pnl={_replayDailyPnlDollars:0.##}|target={executionProfile.DailyTargetDollars:0.##}");
-            return;
-        }
-        if (executionProfile.DailyLossLimitDollars > 0m && _replayDailyPnlDollars <= -executionProfile.DailyLossLimitDollars)
-        {
-            AppendExecutionDecision(signal, entryCandle, "Skip", $"DailyLoss:pnl={_replayDailyPnlDollars:0.##},lossLimit={executionProfile.DailyLossLimitDollars:0.##}", researchPath, stop, risk);
-            AppendExecutionEvent(signal, string.Empty, entryCandle, "SKIP_DAILY_LOSS", "-", researchPath, entryCandle.Close, 0m, $"pnl={_replayDailyPnlDollars:0.##}|lossLimit={executionProfile.DailyLossLimitDollars:0.##}");
             return;
         }
         if (ReplayUseFullLossGuard && executionProfile.MaxFullLossTradesPerDay > 0 && _replayFullLossTradesToday >= executionProfile.MaxFullLossTradesPerDay)
@@ -3491,7 +3468,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         if (isSecondaryExecution)
         {
             var primary = activeExecutions[0];
-            var secondaryQty = IntradayEntryPolicy.AvailableEntryQuantity(Security?.Code ?? string.Empty, requestedQty,
+            var secondaryQty = IntradayEntryPolicy.AvailableConfiguredEntryQuantity(ConfiguredExecutionQuantity, requestedQty,
                 activeExecutions.Sum(x => RemainingExecutionQuantity(x)));
             var pointValue = _snapshot.InstrumentProfile.PointValue;
             var combinedRisk = primary.InitialRiskPoints * pointValue * RemainingExecutionQuantity(primary) +
@@ -3556,22 +3533,23 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             return;
         }
 
-        var qty = IntradayEntryPolicy.AvailableEntryQuantity(Security.Code, requestedQty,
+        var qty = IntradayEntryPolicy.AvailableConfiguredEntryQuantity(ConfiguredExecutionQuantity, requestedQty,
             activeExecutions.Sum(ReservedExecutionQuantity));
         if (qty <= 0m)
         {
             _researchLogger?.AppendInfo(_snapshot.SnapshotId, entryCandle.Bar, entryCandle.Time, "EXEC_SKIP_QTY quantity<=0");
-            var quantityReason = $"ProductQuantityLimit:product={Security.Code}|limit={IntradayEntryPolicy.ProductQuantityLimit(Security.Code)}|requested={requestedQty}|managed={activeExecutions.Sum(x => RemainingExecutionQuantity(x))}";
+            var quantityReason = $"ConfiguredQuantityLimit:limit={ConfiguredExecutionQuantity}|requested={requestedQty}|managed={activeExecutions.Sum(x => RemainingExecutionQuantity(x))}";
             AppendExecutionDecision(signal, entryCandle, "Skip", quantityReason, researchPath, stop, risk);
-            AppendExecutionEvent(signal, string.Empty, entryCandle, "SKIP_PRODUCT_QUANTITY_LIMIT", "-", researchPath, entryCandle.Close, qty, quantityReason);
+            AppendExecutionEvent(signal, string.Empty, entryCandle, "SKIP_CONFIGURED_QUANTITY_LIMIT", "-", researchPath, entryCandle.Close, qty, quantityReason);
             return;
         }
 
         string? physicalEventClaim = null;
-        if (researchPath is "ESResponseAlignedBreakout" or "ESWallRejectionReversal" or "ESExpectedMoveExpansion" or "ESGammaConcentrationResponse" or "CrossMarketIcebergOrderFlowReaction")
+        if (scalp || researchPath is "ESResponseAlignedBreakout" or "ESWallRejectionReversal" or "ESExpectedMoveExpansion" or "ESGammaConcentrationResponse" or "CrossMarketIcebergOrderFlowReaction")
         {
             var eventPart = signal.SkipReasons.FirstOrDefault(x => x.StartsWith("ES_EVENT_KEY:", StringComparison.Ordinal) || x.StartsWith("ICE_EVENT_KEY:", StringComparison.Ordinal));
-            var scope = $"{LiveAccountScope.FromPortfolio(Portfolio)}|{Security?.Code?.Replace("MNQ", "NQ", StringComparison.OrdinalIgnoreCase)}|{IsHistoricalReplayTime(entryCandle.Time)}|{eventPart ?? signal.SignalId}";
+            var contractScope = PhysicalEventExecutionDedup.ContractScope(LiveAccountScope.FromPortfolio(Portfolio), Security?.Code, IsHistoricalReplayTime(entryCandle.Time));
+            var scope = $"{contractScope}|{eventPart ?? signal.SignalId}";
             if (switchPreflightPassed is not null
                 ? PhysicalEventExecutionDedup.IsClaimed(scope, entryCandle.Time)
                 : !PhysicalEventExecutionDedup.TryClaim(scope, entryCandle.Time))
@@ -3597,18 +3575,18 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         var tradeId = $"{entryCandle.Time:yyyyMMdd-HHmm}-{signal.Side}-{entryCandle.Bar}{(isSecondaryExecution ? "-S2" : string.Empty)}{(isDeferredContinuation ? "-DEF" : string.Empty)}";
         if (researchPath is "ESResponseAlignedBreakout" or "ESWallRejectionReversal" or "ESExpectedMoveExpansion" or "ESGammaConcentrationResponse" or "CrossMarketIcebergOrderFlowReaction")
             tradeId += "-" + researchPath;
-        if (researchPath is "NativeIcebergReaction" or "CrossMarketIcebergOrderFlowReaction") tradeId += "-ICE-" + signal.SignalId;
+        if (IsIcebergExecutionPath(researchPath)) tradeId += "-ICE-" + signal.SignalId;
         tradeId += "-" + (Security?.Code ?? ResolveFeishuProductCode()) + "-" + _snapshot.SnapshotId[^8..];
         var maxAllowedRiskPoints = MaxAllowedActualRiskPoints(signal, researchPath, risk);
         var entryOrder = new Order
         {
             Portfolio = Portfolio,
             Security = Security,
-            Type = OrderTypes.Market,
+            Type = scalp ? OrderTypes.Limit : OrderTypes.Market,
             Direction = signal.Side == TradeSide.Long ? OrderDirections.Buy : OrderDirections.Sell,
-            Price = 0m,
+            Price = scalp ? entry : 0m,
             QuantityToFill = qty,
-            TimeInForce = ReplayTimeInForce,
+            TimeInForce = scalp ? TimeInForce.ImmediateOrCancel : ReplayTimeInForce,
             Comment = $"OPF|{tradeId}|ENTRY|{researchPath}|{signal.SignalId}",
             AutoCancel = false
         };
@@ -3650,7 +3628,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         else if (UsesProtectBreakEvenV186(signal.Side, researchPath))
             executeReasons.Add($"ProtectBE1RThen3RV186:triggerR={ProtectBreakEvenTriggerRV186:0.##},targetR={ProtectBreakEvenTargetRV186:0.##}");
         if (!isDeferredContinuation && TryGetActualExitPolicyV209(signal.Side, researchPath, out var policyTargetR, out var policyBreakEvenTriggerR, out var policyTimeStopBars, risk))
-            executeReasons.Add($"ActualExitPolicyV209:targetR={policyTargetR:0.##}|beTriggerR={policyBreakEvenTriggerR:0.##}|timeStopBars={policyTimeStopBars}");
+            executeReasons.Add($"ActualExitPolicyV209:targetR={policyTargetR:0.##}|beTriggerR={EsResponseAlignedBreakoutPolicy.BreakEvenTriggerR(BreakoutProduct, researchPath, policyBreakEvenTriggerR):0.##}|timeStopBars={policyTimeStopBars}");
         var isObservationFiller = IsObservationConfirmFiller(signal, researchPath);
         if (isObservationFiller)
         {
@@ -3747,7 +3725,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         if (targetR != ReplayTargetR)
             executeReasons.Add($"ActualTargetOverride:targetR={targetR:0.##},risk={risk:0.##},path={researchPath}");
         if (researchPath is "ESResponseAlignedBreakout" or "ESWallRejectionReversal" or "ESExpectedMoveExpansion" or "ESGammaConcentrationResponse" or "CrossMarketIcebergOrderFlowReaction")
-            executeReasons.Add($"EvidenceSizedQty:{qty:0.##}");
+            executeReasons.Add($"ConfiguredQty:{qty:0.##}");
         var executeReason = string.Join("|", executeReasons);
         execution.CountedAsObservationFiller = isObservationFiller;
         execution.CountedAsQualityRescue = IsDailyVolumeQualityRescue(signal, researchPath, risk);
@@ -3973,9 +3951,24 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             .Where(other => !ReferenceEquals(other, execution))
             .Sum(ReservedExecutionQuantity);
         var positionQuantity = Math.Max(Math.Abs(GetCurrentAccountPosition()), otherReservedQuantity);
-        if (IntradayEntryPolicy.AvailableEntryQuantity(product, execution.Quantity, positionQuantity) < execution.Quantity)
+        if (execution.ResearchPath == IntradayEntryPolicy.IcebergAbsorptionScalpPath)
         {
-            var reason = $"ProductQuantityLimit:product={product}|limit={IntradayEntryPolicy.ProductQuantityLimit(product)}|requested={execution.Quantity}|position={positionQuantity}";
+            var now = DateTime.UtcNow;
+            var isLong = execution.Side == TradeSide.Long;
+            var tick = _snapshot!.InstrumentProfile.TickSize;
+            if (!EnableMnqIcebergAbsorptionScalp || !ActualOrdersEnabled || _isStoppingActualExecution || _manualInterventionLatch ||
+                _liveReadinessBlocked || positionQuantity != 0m || now - execution.CreatedTime > TimeSpan.FromMilliseconds(750) ||
+                ScalpQuoteBlock(now, tick, out var bid, out var ask) is not null ||
+                (isLong ? ask > execution.CreatedPrice || bid <= execution.Stop : bid < execution.CreatedPrice || ask >= execution.Stop) ||
+                !IntradayEntryPolicy.ScalpRiskReady(isLong, isLong ? ask : bid, execution.Stop, tick, _snapshot.InstrumentProfile.Instrument))
+            {
+                AbortEntrySubmissionV178(execution, execution.CreatedPrice, "IcebergAbsorptionScalpQuoteChanged");
+                return;
+            }
+        }
+        if (IntradayEntryPolicy.AvailableConfiguredEntryQuantity(ConfiguredExecutionQuantity, execution.Quantity, positionQuantity) < execution.Quantity)
+        {
+            var reason = $"ConfiguredQuantityLimit:limit={ConfiguredExecutionQuantity}|requested={execution.Quantity}|position={positionQuantity}";
             AbortEntrySubmissionV178(execution, execution.CreatedPrice, reason);
             return;
         }
@@ -4026,6 +4019,8 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         }
         LogExecutionInfo($"EXEC_ENTRY_QUOTE_PREFLIGHT_OK trade={execution.TradeId} reference={reference:0.########} bid={quote.Bid:0.########} ask={quote.Ask:0.########} barLag={barLag}");
         AppendExecutionEvent(execution, "ENTRY_QUOTE_PREFLIGHT_OK_V178", "ENTRY", reference, execution.Quantity, $"bid={quote.Bid:0.########}|ask={quote.Ask:0.########}|barLag={barLag}|marketSequence={_decisionTapeMarketSequence}");
+        if (execution.ResearchPath == IntradayEntryPolicy.IcebergAbsorptionScalpPath)
+            Interlocked.Increment(ref ScalpFunnelFor(execution.CreatedTime).Submitted);
         await OpenOrderAsync(execution.EntryOrder);
     }
 
@@ -4050,9 +4045,6 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
     {
         _replayExecutionsByTradeId[execution.TradeId] = execution;
         _recentReplayExecutions.Add(execution);
-        var maxStored = Math.Max(ActualMaxVisibleOrders * 3, 12);
-        if (_recentReplayExecutions.Count > maxStored)
-            _recentReplayExecutions.RemoveRange(0, _recentReplayExecutions.Count - maxStored);
     }
 
     private void AppendExecutionDecision(CandidateSignal signal, OpfCandle entryCandle, string decision, string reason, string researchPath, decimal stop, decimal risk, string tradeId = "")
@@ -4077,12 +4069,14 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         var entryQualityTag = BuildEntryQualityTag(signal, entryCandle, researchPath, risk);
         var loggedReason = string.IsNullOrEmpty(entryQualityTag) ? reason : reason + "|" + entryQualityTag;
         if (researchPath is "ESResponseAlignedBreakout" or "ESWallRejectionReversal" or "ESExpectedMoveExpansion" or "ESGammaConcentrationResponse" or "CrossMarketIcebergOrderFlowReaction")
-            loggedReason += $"|EvidenceSizedQty:{EvidenceSizedExecutionQuantity(signal, researchPath, entryCandle.Time):0.##}";
+            loggedReason += $"|ConfiguredQty:{ConfiguredExecutionQuantity:0.##}";
         var targetR = ActualTargetRFor(signal, researchPath, risk);
         var target = TargetFromRisk(signal.Side, entry, risk, targetR);
         var reward = EstimateActualExecutionReward(signal, researchPath, entry, risk);
         var estimatedRr = reward.Points <= 0m || risk <= 0m ? 0m : Math.Round(reward.Points / risk, 4);
 
+        CaptureV5PathAudit(signal.SignalId, researchPath, signal.Side, entryCandle,
+            decision, reason, stop, risk, tradeId);
         CaptureDecisionInput(signal, entryCandle, researchPath, stop, risk, decision, reason, tradeId);
         BufferKnnShadowInput(signal, entryCandle, decision, researchPath, risk, estimatedRr, tradeId);
 
@@ -4511,6 +4505,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
 
     private bool IsReplayExecutionPathEnabled(string researchPath)
     {
+        if (researchPath == IntradayEntryPolicy.IcebergAbsorptionScalpPath) return EnableMnqIcebergAbsorptionScalp && IntradayEntryPolicy.IsIcebergScalpProduct(Security?.Code);
         var configured = ReplayExecutionPath.Split(new[] { '|', ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         return configured.Any(x => x == "*" || string.Equals(x, researchPath, StringComparison.OrdinalIgnoreCase));
     }
@@ -4524,10 +4519,9 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             "BreakawayFvg_Qualified" or
             "FailureReverse_ObservationInvalidated_WideStop1_5R" or
             "FailureReverse_RetestFailed" or
-            "SignificantZoneFirstTouchLong" or
-            "SignificantZoneFirstTouchShort" or
             "NativeIcebergReaction" or
             "CrossMarketIcebergOrderFlowReaction" or
+            IntradayEntryPolicy.IcebergAbsorptionScalpPath or
             "ESResponseAlignedBreakout" or
             "ESWallRejectionReversal" or
             "ESExpectedMoveExpansion" or
@@ -4538,25 +4532,18 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
     {
         return researchPath switch
         {
-            "NativeIcebergReaction" or "CrossMarketIcebergOrderFlowReaction" => true,
+            "NativeIcebergReaction" or "CrossMarketIcebergOrderFlowReaction" or IntradayEntryPolicy.IcebergAbsorptionScalpPath => true,
             "ObservationConfirm" or "ObservationConfirm_WideStop1_5R" or "BreakawayFvg_Qualified" => true,
             "BreakawayFvg" => side == TradeSide.Short,
             "FailureReverse_ObservationInvalidated_WideStop1_5R" or "FailureReverse_RetestFailed" => side == TradeSide.Short,
-            "SignificantZoneFirstTouchLong" => side == TradeSide.Long,
-            "SignificantZoneFirstTouchShort" => side == TradeSide.Short,
             "ESResponseAlignedBreakout" or "ESExpectedMoveExpansion" or "ESGammaConcentrationResponse" or "ESWallRejectionReversal" => true,
             _ => false
         };
     }
 
-    private static bool IsSignificantZoneFirstTouchPath(string researchPath)
-    {
-        return researchPath is SignificantZoneFirstTouchLongPath or SignificantZoneFirstTouchShortPath;
-    }
-
     private string[] ActualExecutionStrategySkipReasons(CandidateSignal signal, string researchPath)
     {
-        if (researchPath is "NativeIcebergReaction" or "CrossMarketIcebergOrderFlowReaction") return Array.Empty<string>();
+        if (IsIcebergExecutionPath(researchPath)) return Array.Empty<string>();
         if (researchPath == "ObservationConfirm")
             return signal.SetupQualityScore.TotalScore < _actualObservationConfirmMinSetupQualityScore
                 ? new[] { $"OCBaseQuality:score={signal.SetupQualityScore.TotalScore:0.##}|min={_actualObservationConfirmMinSetupQualityScore:0.##}" }
@@ -4564,7 +4551,6 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         if (researchPath is "ESResponseAlignedBreakout" or "ESWallRejectionReversal" or "ESExpectedMoveExpansion" or "ESGammaConcentrationResponse")
             return signal.SetupQualityScore.TotalScore >= 45m ? Array.Empty<string>() : new[] { "ESCrossMarketConfirmationQualityBelow45" };
         var reasons = new List<string>();
-        var isSignificantZoneFirstTouch = IsSignificantZoneFirstTouchPath(researchPath);
         var isImmediateFailureReverse = IsImmediateFailureReversePath(signal, researchPath);
         var isFailureReversePreEntry = IsFailureReversePreEntryWideShortPath(signal, researchPath);
         var isObservationConfirm = IsObservationConfirmPath(researchPath);
@@ -4578,12 +4564,10 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         var isObservationConfirmWideStopLowRisk = IsObservationConfirmWideStopLowRiskV132Quality(signal, researchPath);
         var isObservationConfirmRisk22 = IsObservationConfirmRisk22V132Quality(signal, researchPath);
         var isAggressiveExpansionV164 = TryGetAggressiveExpansionV164Rules(signal.Side, researchPath, out var aggressiveMinScore, out _, out _);
-        if (_actualRequireTrendRegime && !signal.RegimeScore.Passed && !isSignificantZoneFirstTouch && !isImmediateFailureReverse && !isFailureReversePreEntry && !isObservationConfirm && !isFailureRetest && !isDailyVolumeFloor && !isMainlineVolumeFiller && !isV122VolumeExpansion && !isBreakawayVolumeExpansion && !isUnknownMicroRiskVolumeExpansion && !isObservationConfirmWideStopVolume && !isObservationConfirmWideStopLowRisk && !isObservationConfirmRisk22 && !isAggressiveExpansionV164)
+        if (_actualRequireTrendRegime && !signal.RegimeScore.Passed && !isImmediateFailureReverse && !isFailureReversePreEntry && !isObservationConfirm && !isFailureRetest && !isDailyVolumeFloor && !isMainlineVolumeFiller && !isV122VolumeExpansion && !isBreakawayVolumeExpansion && !isUnknownMicroRiskVolumeExpansion && !isObservationConfirmWideStopVolume && !isObservationConfirmWideStopLowRisk && !isObservationConfirmRisk22 && !isAggressiveExpansionV164)
             reasons.Add($"StrategyRegimeNotTrend:score={signal.RegimeScore.TotalScore:0.##}");
 
-        var minSetupQuality = isSignificantZoneFirstTouch
-            ? 0m
-            : isDailyVolumeFloor
+        var minSetupQuality = isDailyVolumeFloor
             ? DailyVolumeFloorMinSetupQualityScore
             : isMainlineVolumeFiller
             ? MainlineVolumeFillerMinSetupQualityScore
@@ -4697,7 +4681,10 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
 
     private decimal MaxAllowedActualRiskPoints(CandidateSignal signal, string researchPath, decimal risk)
     {
-        if (StructureRiskPolicy.Applies(researchPath)) return StructureRiskPolicy.MaxPoints;
+        if (researchPath == IntradayEntryPolicy.IcebergAbsorptionScalpPath)
+            return IntradayEntryPolicy.ScalpMaxRiskTicksFor(_snapshot!.InstrumentProfile.Instrument) * _snapshot.InstrumentProfile.TickSize;
+        if (StructureRiskPolicy.Applies(researchPath))
+            return EsResponseAlignedBreakoutPolicy.MaximumInitialRiskPoints(BreakoutProduct, researchPath, StructureRiskPolicy.MaxPoints);
         if (researchPath is "ESResponseAlignedBreakout" or "ESWallRejectionReversal" or "ESExpectedMoveExpansion" or "ESGammaConcentrationResponse")
             return _snapshot?.InstrumentProfile.MaxRiskPointsHard ?? 25m;
         if (researchPath == "CrossMarketIcebergOrderFlowReaction") return StructureRiskPolicy.MaxPoints;
@@ -5257,9 +5244,26 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
     {
         if (_snapshot is null)
             return Array.Empty<string>();
+        var instrument = _snapshot.InstrumentProfile;
+        var product = BreakoutProduct;
+        if (EsResponseAlignedBreakoutPolicy.IsDisabledNqShort(product, researchPath, signal.Side == TradeSide.Long))
+            return new[] { "NQESResponseAlignedBreakoutShortDisabledV300Preview12" };
+        if (EsResponseAlignedBreakoutPolicy.HasMnqProtection(product, researchPath) &&
+            risk > EsResponseAlignedBreakoutPolicy.MnqMaxInitialRiskPoints)
+            return new[] { $"MnqESResponseAlignedBreakoutInitialRiskCap:risk={risk:0.##}|max={EsResponseAlignedBreakoutPolicy.MnqMaxInitialRiskPoints}" };
+        if (researchPath == IntradayEntryPolicy.IcebergAbsorptionScalpPath)
+            return IntradayEntryPolicy.IsIcebergScalpProduct(_snapshot.InstrumentProfile.Instrument) && risk >= _snapshot.InstrumentProfile.TickSize &&
+                risk <= IntradayEntryPolicy.ScalpMaxRiskTicksFor(_snapshot.InstrumentProfile.Instrument) * _snapshot.InstrumentProfile.TickSize
+                ? Array.Empty<string>() : new[] { "IcebergAbsorptionScalpRiskOutOfRange" };
+        var chartInstrument = _snapshot.InstrumentProfile;
+        if (chartInstrument.Instrument is "ES" or "MES" or "GC" or "MGC")
+        {
+            if (risk < chartInstrument.MinStopPoints || risk > chartInstrument.MaxRiskPointsHard)
+                return new[] { $"ChartInstrumentRiskOutOfRange:instrument={chartInstrument.Instrument}|risk={risk:0.##}|min={chartInstrument.MinStopPoints:0.##}|max={chartInstrument.MaxRiskPointsHard:0.##}" };
+        }
         if (researchPath is "NativeIcebergReaction" or "CrossMarketIcebergOrderFlowReaction")
         {
-            var quantity = EvidenceSizedExecutionQuantity(signal, researchPath, entryCandle.Time);
+            var quantity = ConfiguredExecutionQuantity;
             var reject = StructureRiskPolicy.Reject(risk, _snapshot.InstrumentProfile.PointValue, quantity);
             var dollars = risk * _snapshot.InstrumentProfile.PointValue * quantity;
             if (reject is null && dollars > 600m) reject = $"IcebergDollarRiskExceeded:risk={dollars:0.##}|max=600";
@@ -5267,8 +5271,6 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         }
 
         var reasons = new List<string>();
-        var isSignificantZoneFirstTouch = IsSignificantZoneFirstTouchPath(researchPath);
-        var instrument = _snapshot.InstrumentProfile;
         var isDailyVolumeFloor = IsDailyVolumeFloorAllowed(signal, researchPath);
         var isMainlineVolumeFiller = IsMainlineVolumeFiller(signal, researchPath);
         var isObservationVolumeRiskBand = IsObservationConfirmVolumeRiskExpansion(signal, researchPath, risk);
@@ -5355,16 +5357,14 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             // Replace legacy stop-width cuts, retaining quality and daily-cap rules.
             reasons.RemoveAll(reason => !reason.StartsWith("OCWideStopLongExpansionV163DailyCap:", StringComparison.Ordinal) &&
                 !reason.StartsWith("ShortObservationMidRiskQualityCutV112:", StringComparison.Ordinal));
-            var quantity = EvidenceSizedExecutionQuantity(signal, researchPath, entryCandle.Time);
+            var quantity = ConfiguredExecutionQuantity;
             var reject = StructureRiskPolicy.Reject(risk, instrument.PointValue, quantity);
             if (reject is not null) reasons.Add(reject);
         }
 
         var reward = EstimateActualExecutionReward(signal, researchPath, entryCandle.Close, risk);
         var estimatedRr = EstimatedActualRr(signal, researchPath, entryCandle.Close, risk);
-        var minEstimatedRr = isSignificantZoneFirstTouch
-            ? 0m
-            : isAggressiveExpansionV164
+        var minEstimatedRr = isAggressiveExpansionV164
             ? aggressiveMinEstimatedRr
             : isObservationConfirmWideStopLowRisk
             ? ObservationConfirmWideStopLowRiskV132MinEstimatedRr
@@ -5447,6 +5447,8 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
 
     private decimal ActualTargetRFor(TradeSide side, string researchPath, decimal risk)
     {
+        if (researchPath == IntradayEntryPolicy.IcebergAbsorptionScalpPath && risk > 0m)
+            return IntradayEntryPolicy.ScalpTargetTicks * _snapshot!.InstrumentProfile.TickSize / risk;
         if (researchPath == "StartupTestOrder")
             return 1.5m;
         if (TryGetActualExitPolicyV209(side, researchPath, out var targetR, out _, out _, risk))
@@ -5469,12 +5471,10 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
 
     private static bool UsesProtectBreakEvenV186(TradeSide side, string researchPath)
     {
-        if (TryGetActualExitPolicyV209(side, researchPath, out _, out var breakEvenTriggerR, out _))
-            return breakEvenTriggerR > 0m;
-
-        return !UseLegacyV174StrategyPolicyV204 &&
-            IsExecutionEligiblePath(researchPath) &&
-            !UsesZoneBirthSplitRunnerV172(side, researchPath);
+        var hasConfiguredPolicy = TryGetActualExitPolicyV209(side, researchPath, out _, out var breakEvenTriggerR, out _);
+        return IntradayEntryPolicy.ShouldUseProtectBreakEven(hasConfiguredPolicy, breakEvenTriggerR,
+            researchPath == IntradayEntryPolicy.IcebergAbsorptionScalpPath, UseLegacyV174StrategyPolicyV204,
+            IsExecutionEligiblePath(researchPath), UsesZoneBirthSplitRunnerV172(side, researchPath));
     }
 
     private static bool IsDisabledActualPathV209(TradeSide side, string researchPath)
@@ -5622,7 +5622,6 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             return;
 
         _deferredContinuations.Clear();
-        _pendingSignificantZoneFirstTouches.Clear();
         _replayExecutionDate = date;
         _replayTradesToday = 0;
         _replayExitsToday = 0;
@@ -5809,6 +5808,11 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         LogExecutionInfo($"EXEC_MYTRADE trade={tradeId} role={role} price={trade.Price:0.########} volume={trade.Volume:0.########} orderExt={tradeOrder.ExtId} orderState={tradeOrder.State} orderType={tradeOrder.Type} orderDir={tradeOrder.Direction} orderPrice={tradeOrder.Price:0.########} orderTrig={tradeOrder.TriggerPrice:0.########} orderUnfilled={tradeOrder.Unfilled:0.########}");
         AppendExecutionEvent(execution, "MYTRADE", role, trade.Price, trade.Volume, $"orderExt={tradeOrder.ExtId}|orderState={tradeOrder.State}|orderType={tradeOrder.Type}|orderDir={tradeOrder.Direction}|orderPrice={tradeOrder.Price:0.########}|orderTrig={tradeOrder.TriggerPrice:0.########}|orderUnfilled={tradeOrder.Unfilled:0.########}");
 
+        if (role == "ENTRY" && trade.Volume > 0m && execution.ResearchPath == IntradayEntryPolicy.IcebergAbsorptionScalpPath && !execution.ScalpFillCounted)
+        {
+            execution.ScalpFillCounted = true;
+            Interlocked.Increment(ref ScalpFunnelFor(execution.CreatedTime).Filled);
+        }
         if (execution.ExitCompleted && role == "ENTRY")
         {
             var fillQty = Math.Max(0m, trade.Volume);
@@ -5900,6 +5904,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
                 return;
             }
 
+            NotifyFeishuConfirmedEntry(execution);
             if (!execution.BracketSubmitted)
                 await SubmitReplayBracketAsync(execution);
             return;
@@ -6029,9 +6034,58 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
                 (execution.EntryOrder is null || !IsDoneOrder(execution.EntryOrder)))
                 return;
 
+            if (ActualOrdersEnabled && !execution.HistoricalReplayAtCreation)
+            {
+                execution.LiveExitReconcilePendingV221 = true;
+                execution.LiveExitReconcileRoleV221 = role;
+                await TryFinalizeReconciledLiveExitV221(execution);
+                return;
+            }
+
             var finalExitPrice = execution.ExitAvgPrice > 0m ? execution.ExitAvgPrice : trade.Price;
             await FinalizeCompletedExecutionExitAsync(execution, finalExitPrice, role);
         }
+    }
+
+    private void SchedulePendingLiveExitReconciliationsV221()
+    {
+        foreach (var execution in _replayExecutionsByTradeId.Values
+                     .Where(x => x.LiveExitReconcilePendingV221 && !x.ExitCompleted).ToArray())
+        {
+            EnqueueExecutionAction($"LiveExitReconcileV221:{execution.TradeId}", async () =>
+                await TryFinalizeReconciledLiveExitV221(execution));
+        }
+    }
+
+    private async Task TryFinalizeReconciledLiveExitV221(ReplayExecutionState execution)
+    {
+        if (!execution.LiveExitReconcilePendingV221 || execution.ExitCompleted || !IsRegisteredReplayExecution(execution))
+            return;
+
+        var expectedPosition = ActiveReplayExecutions().Sum(x =>
+            (x.Side == TradeSide.Long ? 1m : -1m) * RemainingExecutionQuantity(x));
+        var connectorReady = Connector?.IsConnected == true;
+        var actualPosition = connectorReady ? GetCurrentAccountPosition() : decimal.MinValue;
+        if (!connectorReady || !LiveProtectionFailClosedGuard.AccountPositionMatchesExpected(actualPosition, expectedPosition))
+        {
+            var now = DateTime.UtcNow;
+            var reason = $"trade={execution.TradeId}|actual={(connectorReady ? actualPosition.ToString("0.########", CultureInfo.InvariantCulture) : "unavailable")}|expected={expectedPosition:0.########}|connectorReady={connectorReady}";
+            if (!execution.LiveExitMismatchReportedV221 || now - execution.LiveExitMismatchLastLoggedUtcV221 >= TimeSpan.FromSeconds(5))
+            {
+                execution.LiveExitMismatchReportedV221 = true;
+                execution.LiveExitMismatchLastLoggedUtcV221 = now;
+                LogExecutionInfo($"EXEC_EXIT_ACCOUNT_POSITION_MISMATCH_V221 {reason}");
+                AppendExecutionEvent(execution, "EXIT_ACCOUNT_POSITION_MISMATCH_V221", execution.LiveExitReconcileRoleV221, execution.ExitAvgPrice, execution.ExitFilledQty, reason);
+                SetLiveReadinessBlocked("ExitAccountPositionMismatch", $"Exit fills were reported for {execution.TradeId}, but account position does not match managed executions. No CLOSE notification was sent; verify the position manually.");
+            }
+            return;
+        }
+
+        execution.LiveExitReconcilePendingV221 = false;
+        AppendExecutionEvent(execution, "EXIT_ACCOUNT_POSITION_RECONCILED_V221", execution.LiveExitReconcileRoleV221, execution.ExitAvgPrice, execution.ExitFilledQty, $"actual={actualPosition:0.########}|expected={expectedPosition:0.########}");
+        var finalExitPrice = execution.ExitAvgPrice > 0m ? execution.ExitAvgPrice : execution.CreatedPrice;
+        await FinalizeCompletedExecutionExitAsync(execution, finalExitPrice, execution.LiveExitReconcileRoleV221);
+        ReconcileLiveExecutionState("ExitPositionConfirmed");
     }
 
     private async Task FinalizeCompletedExecutionExitAsync(ReplayExecutionState execution, decimal finalExitPrice, string role)
@@ -6188,12 +6242,10 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         LogExecutionInfo($"DYNAMIC_EXIT_COMPARISON trade={execution.TradeId} actualNet={net} early075ObservedPoints={execution.EarlyExitComparison.ExitPoints?.ToString() ?? "UNRESOLVED"} lock125ObservedPoints={execution.LockExitComparison.ExitPoints?.ToString() ?? "UNRESOLVED"} source=ForwardObservedPrices notBrokerFills=true");
         var tradingDay = GlobexTradingDayKey(execution.CreatedTime);
         RollLiveWeeklyPnlIfNeeded(tradingDay);
-        var weeklyGateWasActive = IsWeeklyLongLossGateActive(out _);
         _liveAccountDailyNetPnlDollars += net;
         _liveAccountWeeklyNetPnlDollars += net;
         if (execution.Side == TradeSide.Long)
             _liveLongWeeklyNetPnlDollars += net;
-        TriggerWeeklyLongLossGateIfNeeded();
 
         _researchLogger?.AppendLiveAccountPnl(
             _snapshot.SnapshotId,
@@ -6214,25 +6266,12 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             execution.HistoricalReplayAtCreation);
         AppendExecutionEvent(execution, "LIVE_ACCOUNT_PNL", classification, exitPrice, quantity, $"gross={gross:0.##}|rawGross={rawGross:0.##}|source={pnlSource}|commission={commission:0.##}|net={net:0.##}|dailyNet={_liveAccountDailyNetPnlDollars:0.##}");
 
-        if (_actualDailyLossLimitDollars > 0m && _liveAccountDailyNetPnlDollars <= -_actualDailyLossLimitDollars)
-        {
-            NotifyLiveIssue($"DailyLoss:{tradingDay:yyyyMMdd}", $"Trading-day net loss limit reached: {_liveAccountDailyNetPnlDollars:0.##} USD (limit -{_actualDailyLossLimitDollars:0.##}). New Actual entries are blocked for {tradingDay:yyyy-MM-dd}.");
-        }
-        if (!weeklyGateWasActive && IsWeeklyLongLossGateActive(out var weeklyLongLossReason))
-        {
-            AppendExecutionEvent(execution, "WEEKLY_LONG_LOSS_GATE_TRIGGERED_V219", "-", exitPrice, quantity, weeklyLongLossReason);
-            NotifyLiveIssue(
-                $"WeeklyLongLoss:{_liveAccountPnlWeekStart:yyyyMMdd}",
-                $"Weekly Long gate triggered for {_liveAccountPnlWeekStart:yyyy-MM-dd}: account net {_liveAccountWeeklyNetPnlDollars:0.##} USD, Long net {_liveLongWeeklyNetPnlDollars:0.##} USD, limit -{_actualWeeklyLongLossLimitDollars:0.##}. Existing positions remain protected; new Long entries are blocked until next week while Short entries remain eligible.");
-        }
     }
 
     private bool IsWeeklyLongLossGateActive(out string reason)
     {
-        reason = _weeklyLongLossGateTriggered
-            ? $"WeeklyLongLossV219:week={_liveAccountPnlWeekStart:yyyy-MM-dd}|accountNet={_liveAccountWeeklyNetPnlDollars:0.##}|longNet={_liveLongWeeklyNetPnlDollars:0.##}|limit={_actualWeeklyLongLossLimitDollars:0.##}|trigger={_weeklyLongLossGateTrigger}"
-            : string.Empty;
-        return _actualWeeklyLongLossLimitDollars > 0m && _weeklyLongLossGateTriggered;
+        reason = string.Empty;
+        return false;
     }
 
     private void TriggerWeeklyLongLossGateIfNeeded()
@@ -6270,7 +6309,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         try
         {
             var root = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-            var directory = Path.Combine(root, "ATAS", "StrategyLogs", "OPFStrategyV1");
+            var directory = Path.Combine(root, StrategyVersions.PlatformDataDirectory, "StrategyLogs", "OPFStrategyV1");
             if (Directory.Exists(directory))
             {
                 var restoredTradeIds = new HashSet<string>(StringComparer.Ordinal);
@@ -6309,12 +6348,6 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             _liveAccountWeeklyNetPnlDollars = Math.Round(_liveAccountWeeklyNetPnlDollars, 2);
             _liveLongWeeklyNetPnlDollars = Math.Round(_liveLongWeeklyNetPnlDollars, 2);
             LogLiveReadinessInfo($"LIVE_TRADING_WEEK_NET_RESTORED week={_liveAccountPnlWeekStart:yyyy-MM-dd} accountNet={_liveAccountWeeklyNetPnlDollars:0.##} longNet={_liveLongWeeklyNetPnlDollars:0.##}");
-            if (IsWeeklyLongLossGateActive(out _))
-            {
-                NotifyLiveIssue(
-                    $"WeeklyLongLoss:{_liveAccountPnlWeekStart:yyyyMMdd}",
-                    $"Restored weekly state blocks new Long entries: account net {_liveAccountWeeklyNetPnlDollars:0.##} USD, Long net {_liveLongWeeklyNetPnlDollars:0.##} USD, limit -{_actualWeeklyLongLossLimitDollars:0.##}. Short entries remain eligible.");
-            }
         }
         catch (Exception ex)
         {
@@ -6339,13 +6372,13 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         try
         {
             var root = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-            var directory = Path.Combine(root, "ATAS", "StrategyLogs", "OPFStrategyV1");
+            var directory = Path.Combine(root, StrategyVersions.PlatformDataDirectory, "StrategyLogs", "OPFStrategyV1");
             if (!Directory.Exists(directory))
                 return;
 
             var restored = new HashSet<string>(StringComparer.Ordinal);
             var legacyIdentity = new LegacyPnlIdentity();
-            var platformLogDirectory = Path.Combine(root, "ATAS", "Logs");
+            var platformLogDirectory = Path.Combine(root, StrategyVersions.PlatformDataDirectory, "Logs");
             if (Directory.Exists(platformLogDirectory))
             {
                 foreach (var platformLog in Directory.EnumerateFiles(platformLogDirectory, "app_*.log")
@@ -6418,8 +6451,6 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
 
             _liveAccountDailyNetPnlDollars = Math.Round(_liveAccountDailyNetPnlDollars, 2);
             LogLiveReadinessInfo($"LIVE_TRADING_DAY_NET_RESTORED tradingDay={date:yyyy-MM-dd} net={_liveAccountDailyNetPnlDollars:0.##} normalTrades={_replayTradesToday}");
-            if (_actualDailyLossLimitDollars > 0m && _liveAccountDailyNetPnlDollars <= -_actualDailyLossLimitDollars)
-                NotifyLiveIssue($"DailyLoss:{date:yyyyMMdd}", $"Restored daily net loss is {_liveAccountDailyNetPnlDollars:0.##} USD, at or below the -{_actualDailyLossLimitDollars:0.##} limit. New Actual entries remain blocked.");
         }
         catch (Exception ex)
         {
@@ -6886,11 +6917,27 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             _recentExecutionHudItems.Dequeue();
     }
 
+    private async Task<bool> OpenProtectionPairV223Async(ReplayExecutionState execution, Order stop, string stopRole, Order target, string targetRole)
+    {
+        // CQG buffers the first OCO member until its sibling is submitted.
+        var accepted = await LiveProtectionFailClosedGuard.RegisterPairAsync(
+            () => OpenProtectionOrderAsync(execution, stop, stopRole),
+            () => OpenProtectionOrderAsync(execution, target, targetRole));
+        if (!accepted) return false;
+        AppendExecutionEvent(execution, $"{stopRole}_SENT", stopRole, stop.TriggerPrice, stop.QuantityToFill, stop.OCOGroup ?? string.Empty);
+        AppendExecutionEvent(execution, $"{targetRole}_SENT", targetRole, target.Price, target.QuantityToFill, target.OCOGroup ?? string.Empty);
+        if (IsDoneOrder(stop)) await TryCancelExecutionOrderAsync(target, $"Immediate{stopRole}");
+        if (IsDoneOrder(target)) await TryCancelExecutionOrderAsync(stop, $"Immediate{targetRole}");
+        return true;
+    }
+
     private async Task<bool> OpenProtectionOrderAsync(ReplayExecutionState execution, Order order, string role)
     {
         try
         {
-            await OpenOrderAsync(order);
+            await LiveProtectionFailClosedGuard.AwaitRegistrationAsync(OpenOrderAsync(order), TimeSpan.FromSeconds(5));
+            if (!LiveProtectionFailClosedGuard.RegistrationAcknowledged(order.State.ToString()))
+                throw new InvalidOperationException($"Protection registration returned without an active or completed order: {order.State}");
             return true;
         }
         catch (Exception ex)
@@ -6898,6 +6945,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             var message = $"role={role}|err={ex.GetType().Name}:{ex.Message}";
             LogExecutionInfo($"EXEC_PROTECTION_SUBMIT_FAIL trade={execution.TradeId} {message}");
             AppendExecutionEvent(execution, "PROTECTION_SUBMIT_FAIL", role, order.Price > 0m ? order.Price : order.TriggerPrice, order.QuantityToFill, message);
+            SetLiveReadinessBlocked("ProtectionRegistrationFailed", $"Protection registration failed for {execution.TradeId}: {message}");
             NotifyLiveIssue($"ProtectionSubmitFail:{execution.TradeId}:{role}", $"Protection order submission failed for {execution.TradeId}. role={role}. Emergency flatten is being submitted.");
             await SubmitEmergencyFlattenAsync(execution, RemainingExecutionQuantity(execution), $"ProtectionSubmitFailed:{role}");
             return false;
@@ -6929,6 +6977,16 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         LogExecutionInfo($"EXEC_PROTECTION_QUOTE_PREFLIGHT_OK trade={execution.TradeId} reference={reference:0.########} bid={quote.Bid:0.########} ask={quote.Ask:0.########} barLag={barLag}");
         AppendExecutionEvent(execution, "PROTECTION_QUOTE_PREFLIGHT_OK_V178", "-", reference, qty, $"bid={quote.Bid:0.########}|ask={quote.Ask:0.########}|barLag={barLag}");
 
+        if (execution.ResearchPath == IntradayEntryPolicy.IcebergAbsorptionScalpPath &&
+            (!IntradayEntryPolicy.ScalpRiskReady(execution.Side == TradeSide.Long, entry, execution.Stop, _snapshot!.InstrumentProfile.TickSize, _snapshot.InstrumentProfile.Instrument) ||
+             (execution.Side == TradeSide.Long ? quote.Bid <= execution.Stop : quote.Ask >= execution.Stop)))
+        {
+            const string reason = "IcebergAbsorptionScalpStructureInvalidAfterFill";
+            IsolateAbnormalSafetyFlattenV182(execution, reason);
+            execution.EmergencyFlattenSubmitted = true;
+            await SubmitEmergencyFlattenAsync(execution, qty, reason);
+            return;
+        }
         RepriceExecutionBracketFromFill(execution);
         if (string.Equals(execution.Lane, "Secondary", StringComparison.Ordinal))
         {
@@ -7021,6 +7079,14 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         execution.StopOrder = sl;
         execution.TargetOrder = tp;
         execution.BracketQty = qty;
+        if (!IsHistoricalReplayTime(_lastResearchCandle?.Time ?? execution.CreatedTime))
+        {
+            if (!await OpenProtectionPairV223Async(execution, sl, "SL", tp, "TP")) return;
+            execution.BracketSubmitted = true;
+            ScheduleProtectionLossCheckIfNeeded("OcoPairSubmittedV223");
+            TryActivatePendingProtectedSecondaryV216(execution);
+            return;
+        }
         if (!await OpenProtectionOrderAsync(execution, sl, "SL"))
             return;
         LogExecutionInfo($"EXEC_SL_SENT trade={execution.TradeId} stop={execution.Stop:0.########} qty={qty}");
@@ -7072,11 +7138,12 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             _snapshot!.InstrumentProfile.TickSize);
         execution.BracketQty = SplitBaseQuantity(execution) + ZoneBirthSplitRunnerV172RunnerQuantity;
 
-        if (!await SubmitZoneBirthSplitLegV172Async(execution, false, execution.IcebergSplit))
+        var historicalSplit = IsHistoricalReplayTime(_lastResearchCandle?.Time ?? execution.CreatedTime);
+        if (!await SubmitZoneBirthSplitLegV172Async(execution, false, execution.IcebergSplit && historicalSplit))
             return;
-        if (!await SubmitZoneBirthSplitLegV172Async(execution, true, execution.IcebergSplit))
+        if (!await SubmitZoneBirthSplitLegV172Async(execution, true, execution.IcebergSplit && historicalSplit))
             return;
-        if (execution.IcebergSplit)
+        if (execution.IcebergSplit && historicalSplit)
         {
             if (!await SubmitSplitTargetAsync(execution, false)) return;
             if (!await SubmitSplitTargetAsync(execution, true)) return;
@@ -7136,6 +7203,9 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             execution.StopOrder = stop;
             execution.TargetOrder = target;
         }
+
+        if (!IsHistoricalReplayTime(_lastResearchCandle?.Time ?? execution.CreatedTime))
+            return await OpenProtectionPairV223Async(execution, stop, stopRole, target, targetRole);
 
         if (!await OpenProtectionOrderAsync(execution, stop, stopRole))
             return false;
@@ -7326,18 +7396,18 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             execution.RunnerTargetOrder = order;
     }
 
-    private static bool IsEntryFillRiskDriftAccepted(ReplayExecutionState execution)
+    private bool IsEntryFillRiskDriftAccepted(ReplayExecutionState execution)
     {
         return IsEntryRiskDriftAccepted(execution, execution.InitialRiskPoints);
     }
 
-    private static bool IsEntryRiskDriftAccepted(ReplayExecutionState execution, decimal risk)
+    private bool IsEntryRiskDriftAccepted(ReplayExecutionState execution, decimal risk)
     {
-        if (IsBreakawayPath(execution.ResearchPath))
+        if (IsBreakawayPath(execution.ResearchPath) || EsResponseAlignedBreakoutPolicy.HasMnqProtection(BreakoutProduct, execution.ResearchPath))
             return false;
         if (IsObservationConfirmPath(execution.ResearchPath) && execution.Side == TradeSide.Long)
             return false;
-        return execution.PlannedRiskPoints <= execution.MaxAllowedRiskPoints &&
+        return execution.ResearchPath != IntradayEntryPolicy.IcebergAbsorptionScalpPath && execution.PlannedRiskPoints <= execution.MaxAllowedRiskPoints &&
             risk <= execution.MaxAllowedRiskPoints + EntryFillRiskDriftTolerancePoints;
     }
 
@@ -7346,7 +7416,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         if (_snapshot is null || entry <= 0m)
             return execution.PlannedRiskPoints;
 
-        var minRisk = execution.ResearchPath is "NativeIcebergReaction" or "CrossMarketIcebergOrderFlowReaction" ? _snapshot.InstrumentProfile.TickSize :
+        var minRisk = IsIcebergExecutionPath(execution.ResearchPath) ? _snapshot.InstrumentProfile.TickSize :
             Math.Max(_snapshot.InstrumentProfile.MinStopPoints, _snapshot.InstrumentProfile.TickSize);
         var stop = execution.Stop;
         if (execution.Side == TradeSide.Long)
@@ -7369,7 +7439,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             return;
 
         var entry = execution.EntryAvgPrice > 0m ? execution.EntryAvgPrice : execution.CreatedPrice;
-        var minRisk = execution.ResearchPath is "NativeIcebergReaction" or "CrossMarketIcebergOrderFlowReaction" ? _snapshot.InstrumentProfile.TickSize :
+        var minRisk = IsIcebergExecutionPath(execution.ResearchPath) ? _snapshot.InstrumentProfile.TickSize :
             Math.Max(_snapshot.InstrumentProfile.MinStopPoints, _snapshot.InstrumentProfile.TickSize);
         var stop = execution.Stop;
         if (execution.Side == TradeSide.Long)
@@ -7386,7 +7456,8 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         stop = AlignToTick(stop, _snapshot.InstrumentProfile.TickSize);
         var risk = Math.Abs(entry - stop);
         var oldTargetR = execution.TargetR;
-        execution.TargetR = ActualTargetRFor(execution.Side, execution.ResearchPath, execution.PlannedRiskPoints);
+        execution.TargetR = ActualTargetRFor(execution.Side, execution.ResearchPath,
+            execution.ResearchPath == IntradayEntryPolicy.IcebergAbsorptionScalpPath ? risk : execution.PlannedRiskPoints);
         var target = execution.Side == TradeSide.Long
             ? entry + risk * execution.TargetR
             : entry - risk * execution.TargetR;
@@ -7507,7 +7578,8 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
     private void ScheduleProtectBreakEvenV186(ReplayExecutionState execution, decimal marketPrice)
     {
         var currentBar = Math.Max(_lastSeenBar, _lastResearchCandle?.Bar ?? -1);
-        if (_snapshot is null || execution.ExitCompleted || execution.ZoneBirthSplitRunnerV172 || IsIcebergExecutionPath(execution.ResearchPath) ||
+        if (_snapshot is null || execution.ExitCompleted || execution.ZoneBirthSplitRunnerV172 ||
+            (IsIcebergExecutionPath(execution.ResearchPath) && execution.ResearchPath != IntradayEntryPolicy.IcebergAbsorptionScalpPath) ||
             (!execution.IsDeferredContinuation &&
              (!UsesProtectBreakEvenV186(execution.Side, execution.ResearchPath) ||
               IsStaticDynamicExitV215(execution.Side, execution.ResearchPath, execution.PlannedRiskPoints))) || !execution.BracketSubmitted ||
@@ -7697,13 +7769,19 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         });
     }
 
-    private static decimal ProtectBreakEvenTriggerRFor(ReplayExecutionState execution)
+    private string BreakoutProduct => ProfileCatalog.ContractRoot(Security?.Code);
+
+    private decimal ProtectBreakEvenTriggerRFor(ReplayExecutionState execution)
     {
-        if (execution.ResearchPath == "ESResponseAlignedBreakout")
-            return .75m;
-        if (TryGetActualExitPolicyV209(execution.Side, execution.ResearchPath, out _, out var triggerR, out _) && triggerR > 0m)
-            return triggerR;
-        return ProtectBreakEvenTriggerRV186;
+        if (execution.ResearchPath == IntradayEntryPolicy.IcebergAbsorptionScalpPath)
+            return IntradayEntryPolicy.ScalpBreakEvenTriggerR(execution.InitialRiskPoints, _snapshot!.InstrumentProfile.TickSize, _actualCommissionPerContractRoundTrip, _snapshot.InstrumentProfile.PointValue);
+
+        var configuredTriggerR = TryGetActualExitPolicyV209(execution.Side, execution.ResearchPath, out _, out var triggerR, out _) && triggerR > 0m
+            ? triggerR
+            : ProtectBreakEvenTriggerRV186;
+        return EsResponseAlignedBreakoutPolicy.BreakEvenTriggerR(
+            BreakoutProduct, execution.ResearchPath,
+            configuredTriggerR);
     }
 
     private static bool RequiresNextBarBreakEvenV209(ReplayExecutionState execution)
@@ -7844,6 +7922,34 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             : candle.High >= execution.Stop || candle.Low <= execution.Target;
     }
 
+    private void ScheduleScalpIocRemainderCancel(ReplayExecutionState execution, Order order)
+    {
+        if (execution.ScalpIocRemainderCancelScheduled || execution.ScalpIocRemainderCancelRequested)
+            return;
+
+        execution.ScalpIocRemainderCancelScheduled = true;
+        _ = CancelScalpIocRemainderAfterDelayAsync(execution, order);
+    }
+
+    private async Task CancelScalpIocRemainderAfterDelayAsync(ReplayExecutionState execution, Order order)
+    {
+        await Task.Delay(ScalpIocRemainderCancelDelayMs);
+        EnqueueExecutionAction("CancelScalpIocRemainder", async () =>
+        {
+            execution.ScalpIocRemainderCancelScheduled = false;
+            var currentOrder = execution.EntryOrder;
+            if (currentOrder is null || !Equals(currentOrder.ExtId, order.ExtId) ||
+                !EntryOrderLifecyclePolicy.ShouldCancelIocRemainder(
+                    execution.ResearchPath, currentOrder.State.ToString(), execution.EntryFilledQty, currentOrder.Unfilled, execution.ExitCompleted))
+                return;
+
+            execution.ScalpIocRemainderCancelRequested = true;
+            var reason = $"delayMs={ScalpIocRemainderCancelDelayMs}|state={currentOrder.State}|unfilled={currentOrder.Unfilled:0.########}";
+            AppendExecutionEvent(execution, "SCALP_IOC_REMAINDER_CANCEL_REQUESTED", "ENTRY", currentOrder.Price, currentOrder.Unfilled, reason);
+            await TryCancelExecutionOrderAsync(currentOrder, "ScalpIocRemainder");
+        });
+    }
+
     private void ScheduleStaleUnfilledEntryAbortIfNeeded(OpfCandle candle)
     {
         foreach (var execution in ActiveReplayExecutions())
@@ -7868,6 +7974,17 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             LogExecutionInfo($"EXEC_ENTRY_STALE_NO_FILL trade={execution.TradeId} {reason}");
             AppendExecutionEvent(execution, "ENTRY_STALE_NO_FILL", "ENTRY", execution.CreatedPrice, execution.Quantity, reason);
             await TryCancelExecutionOrderAsync(execution.EntryOrder, "StaleNoEntryFill");
+
+            if (execution.ResearchPath == IntradayEntryPolicy.IcebergAbsorptionScalpPath)
+            {
+                if (execution.EntryFilledQty > 0m || execution.EntryOrder is not { } scalpOrder ||
+                    IsWorkingExecutionOrder(scalpOrder) || scalpOrder.Unfilled < execution.Quantity)
+                {
+                    execution.EntryAbortPending = false;
+                    return;
+                }
+                RollBackNormalTradeCounters(execution);
+            }
 
             execution.ExitCompleted = true;
             execution.ExitBar = candle.Bar;
@@ -8091,6 +8208,9 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         }
 
         var entryState = execution.EntryOrder?.State.ToString();
+        if (execution.ResearchPath == IntradayEntryPolicy.IcebergAbsorptionScalpPath &&
+            execution.EntryOrder is { } scalpOrder && !string.IsNullOrWhiteSpace(entryState) && IsInactiveOrderState(entryState))
+            return scalpOrder.Unfilled >= execution.Quantity;
         if (!string.IsNullOrWhiteSpace(entryState) && IsInactiveOrderState(entryState))
             return true;
 
@@ -8341,10 +8461,22 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
                 return;
             }
 
+            var flattenOrderFullyFilled = IsFilledExecutionOrder(execution.EmergencyFlattenOrder);
             var accountPosition = Math.Abs(GetCurrentAccountPosition());
-            var remainingQty = Math.Min(accountPosition, RemainingExecutionQuantity(execution));
-            if (remainingQty <= 0m)
+            var executionRemaining = RemainingExecutionQuantity(execution);
+            if (!LiveProtectionFailClosedGuard.RequiresEmergencyFlattenResidual(
+                    flattenOrderFullyFilled, accountPosition, executionRemaining))
+            {
+                if (flattenOrderFullyFilled && executionRemaining > 0m)
+                {
+                    var detail = $"reason={reason}|accountPosition={accountPosition:0.########}|executionRemaining={executionRemaining:0.########}|awaitingExitCallback";
+                    AppendExecutionEvent(execution, "EMERGENCY_FLATTEN_RESIDUAL_SUPPRESSED_FILLED_ORDER", "FLATTEN", 0m, 0m, detail);
+                    SetLiveReadinessBlocked("EmergencyFlattenFillCallbackPending", $"Completed emergency flatten for {execution.TradeId} is awaiting exit/account-position reconciliation. {detail}");
+                }
                 return;
+            }
+
+            var remainingQty = Math.Min(accountPosition, executionRemaining);
 
             execution.EmergencyFlattenOrderSubmitted = false;
             LogExecutionInfo($"EXEC_EMERGENCY_FLATTEN_RESIDUAL trade={execution.TradeId} reason={reason} qty={remainingQty:0.########}");
@@ -8405,7 +8537,16 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             (execution.EntryAvgPrice > 0m ? execution.EntryAvgPrice : execution.CreatedPrice);
         LogExecutionInfo($"EXEC_EMERGENCY_FLATTEN_SEND trade={execution.TradeId} reason={reason} dir={direction} qty={qty:0.########} reference={execution.EmergencyFlattenReferencePriceV205:0.########}");
         AppendExecutionEvent(execution, "EMERGENCY_FLATTEN_SEND", "FLATTEN", execution.EmergencyFlattenReferencePriceV205, qty, $"{reason}|reference={execution.EmergencyFlattenReferencePriceV205:0.########}");
-        await OpenOrderAsync(order);
+        try
+        {
+            await LiveProtectionFailClosedGuard.AwaitRegistrationAsync(OpenOrderAsync(order), TimeSpan.FromSeconds(5));
+        }
+        catch (Exception ex)
+        {
+            AppendExecutionEvent(execution, "EMERGENCY_FLATTEN_UNCONFIRMED_V222", "FLATTEN", 0m, qty, ex.Message);
+            SetLiveReadinessBlocked("EmergencyFlattenUnconfirmed", $"Emergency exit not confirmed for {execution.TradeId}. Verify account position and orders immediately.");
+            NotifyLiveIssue($"EmergencyFlattenUnconfirmed:{execution.TradeId}", $"Emergency exit registration failed or timed out: {ex.Message}. Verify account position and orders immediately.");
+        }
     }
 
     private void LogExecutionInfo(string message)
@@ -8527,9 +8668,8 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
     private string ResolveFeishuProductCode()
     {
         var code = Security?.Code ?? InstrumentProfileName;
-        var match = System.Text.RegularExpressions.Regex.Match(
-            code, @"^(MNQ|MES|NQ|ES)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-        return match.Success ? match.Value.ToUpperInvariant() : InstrumentProfileName.Split('_')[0];
+        var root = ProfileCatalog.ContractRoot(code);
+        return root.Length > 0 ? root : code;
     }
 
     private bool TryGetFeishuWebhook(out Uri webhook)
@@ -8539,23 +8679,25 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             string.Equals(webhook.Host, "open.feishu.cn", StringComparison.OrdinalIgnoreCase);
     }
 
-    private async Task SendFeishuTradeAsync(Uri webhook, string text, ReplayExecutionState execution, string role)
+    private async Task SendFeishuTradeAsync(Uri webhook, string text, ReplayExecutionState execution, string role,
+        Action<string, string>? audit = null)
     {
+        audit ??= (name, details) => AppendExecutionEvent(execution, name, role, 0m, 0m, details);
         try
         {
             var result = await FeishuNotificationSender.SendAsync(FeishuHttpClient, webhook, text,
-                (attempt, observed) => AppendExecutionEvent(execution, "FEISHU_TRADE_RESULT", role, 0m, 0m,
+                (attempt, observed) => audit("FEISHU_TRADE_RESULT",
                     $"attempt={attempt}|status={observed.HttpStatus}|businessCode={observed.BusinessCode?.ToString() ?? "unknown"}|success={observed.Success}")).ConfigureAwait(false);
             if (!result.Success)
             {
-                AppendExecutionEvent(execution, "FEISHU_TRADE_DELIVERY_FAILED", role, 0m, 0m,
+                audit("FEISHU_TRADE_DELIVERY_FAILED",
                     $"status={result.HttpStatus}|businessCode={result.BusinessCode?.ToString() ?? "unknown"}");
                 LogExecutionInfo($"FEISHU_TRADE_REJECTED trade={execution.TradeId} role={role} status={result.HttpStatus} businessCode={result.BusinessCode}");
             }
         }
         catch (Exception ex)
         {
-            AppendExecutionEvent(execution, "FEISHU_TRADE_FAILED", role, 0m, 0m, $"error={ex.GetType().Name}");
+            audit("FEISHU_TRADE_FAILED", $"error={ex.GetType().Name}");
         }
     }
 
@@ -8735,6 +8877,8 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             LogExecutionInfo($"EXEC_STOP_FLATTEN_UNCONFIRMED trade={execution.TradeId} {reason}");
             AppendExecutionEvent(execution, "STOP_FLATTEN_UNCONFIRMED", "FLATTEN", 0m, Math.Abs(GetCurrentAccountPosition()), reason);
             NotifyLiveIssue($"StopFlattenUnconfirmed:{execution.TradeId}", $"Strategy stopped without a confirmed flatten fill for {execution.TradeId}. AccountPosition={GetCurrentAccountPosition():0.########}. Verify the account and working orders manually.");
+            if (!execution.HistoricalReplayAtCreation && Connector is { } connector)
+                _ = WatchStoppedExecutionExitAsync(execution, connector);
             if (GetCurrentAccountPosition() != 0m)
                 return;
         }
@@ -8749,6 +8893,106 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             LogExecutionInfo($"EXEC_STOP_CLEANUP_FAIL trade={execution.TradeId} err={ex.GetType().Name}:{ex.Message}");
             AppendExecutionEvent(execution, "STOP_CLEANUP_FAIL", "-", 0m, CountWorkingProtectionOrders(execution), ex.Message);
             NotifyLiveIssue($"StopCleanupFail:{execution.TradeId}", $"Stop-time order cleanup failed for {execution.TradeId}: {ex.Message}. Verify working orders manually.");
+        }
+    }
+
+    private async Task WatchStoppedExecutionExitAsync(ReplayExecutionState execution, IDataFeedConnector connector)
+    {
+        if (_snapshot is not { } snapshot || _researchLogger is not { } logger ||
+            Portfolio is not { } portfolio || Security is not { } security ||
+            !_feishuNotificationEnabled || !TryGetFeishuWebhook(out var webhook))
+            return;
+
+        var account = LiveAccountScope.FromPortfolio(portfolio);
+        var product = ResolveFeishuProductCode();
+        var pointValue = snapshot.InstrumentProfile.PointValue;
+        var commission = _actualCommissionPerContractRoundTrip;
+        var direction = execution.Side == TradeSide.Long ? OrderDirections.Sell : OrderDirections.Buy;
+        var fills = new StoppedExitFills();
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        bool WatchEnded() => finished.Task.IsCompleted || execution.FeishuExitNotificationQueued;
+
+        void ObserveFills(IDataFeedConnector source, IEnumerable<MyTrade> trades)
+        {
+            if (WatchEnded()) return;
+            foreach (var trade in trades)
+            {
+                if (trade.Order is not { } order || order.Security?.Code != security.Code || order.Direction != direction ||
+                    LiveAccountScope.FromPortfolio(order.Portfolio) != account ||
+                    !TryParseExecutionComment(order.Comment, out var tradeId, out var role) ||
+                    tradeId != execution.TradeId || !(IsProtectiveExitRole(role) || role is "FLATTEN" or "TIME_STOP" or ReplayStopExitRole) ||
+                    !IsExpectedTradeOrder(execution, role, order, out _) ||
+                    string.IsNullOrWhiteSpace(trade.Id) || trade.Price <= 0m || trade.Volume <= 0m || trade.Time == default)
+                    continue;
+
+                var id = trade.Id;
+                var fill = (trade.Price, trade.Volume, trade.Time, role);
+                EnqueueExecutionAction("StoppedExecutionExitFill", () =>
+                {
+                    if (!WatchEnded())
+                    {
+                        fills.Add(id, fill.Price, fill.Volume, fill.Time, fill.role);
+                        TryNotify();
+                    }
+                    return Task.CompletedTask;
+                });
+            }
+        }
+
+        void ObservePosition(IDataFeedConnector source, IEnumerable<Position> positions)
+        {
+            if (WatchEnded()) return;
+            EnqueueExecutionAction("StoppedExecutionExitReconcile", () =>
+            {
+                if (!WatchEnded()) TryNotify();
+                return Task.CompletedTask;
+            });
+        }
+
+        void TryNotify()
+        {
+            var quantity = execution.EntryFilledQty;
+            if (!connector.IsConnected || fills.Summarize(quantity, connector.GetPosition(portfolio, security, null)?.Volume) is not { } close)
+                return;
+
+            execution.FeishuExitNotificationQueued = true;
+            finished.TrySetResult();
+            var time = DateTime.SpecifyKind(close.Time, DateTimeKind.Utc);
+            var price = close.Price;
+            var points = execution.Side == TradeSide.Long ? price - execution.EntryAvgPrice : execution.EntryAvgPrice - price;
+            var text = FeishuTradeNotification.FormatCompletedExit(execution.TradeId, product, execution.Side.ToString(),
+                execution.EntryAvgPrice, price, close.Role, points, Math.Round(points * pointValue * quantity, 2),
+                execution.ResearchPath, eventTime: new DateTimeOffset(time), commissionDollars: Math.Round(quantity * commission, 2),
+                breakEvenApplied: execution.ProtectBreakEvenAppliedV186 || execution.RunnerBreakEvenApplied,
+                filledQuantity: quantity, exitDetail: execution.TimeStopReason);
+            void Audit(string name, string details) => logger.AppendExecutionEvent(snapshot.SnapshotId, execution.SignalId,
+                execution.TradeId, time, execution.CreatedBar, name, "EXIT", execution.Side.ToString(), execution.ResearchPath,
+                price, quantity, details);
+
+            Audit("FEISHU_EXIT_QUEUED", $"source=StoppedExecution|exitRole={close.Role}");
+            _ = SendFeishuTradeAsync(webhook, text, execution, "EXIT", Audit);
+        }
+
+        connector.NewMyTrades += ObserveFills;
+        connector.PositionsChanged += ObservePosition;
+        try
+        {
+            // Subscribe first so a fill cannot fall between catch-up and the live event.
+            ObserveFills(connector, connector.MyTrades);
+            ObservePosition(connector, Array.Empty<Position>());
+            await finished.Task.WaitAsync(TimeSpan.FromDays(1)).ConfigureAwait(false);
+        }
+        catch (TimeoutException) { }
+        catch (Exception ex)
+        {
+            LogExecutionInfo($"EXEC_STOP_EXIT_WATCH_FAIL trade={execution.TradeId} err={ex.GetType().Name}");
+        }
+        finally
+        {
+            finished.TrySetResult();
+            connector.NewMyTrades -= ObserveFills;
+            connector.PositionsChanged -= ObservePosition;
         }
     }
 
@@ -10728,8 +10972,8 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         var dailyTradeLimitText = ReplayMaxTradesPerDay > 0 ? ReplayMaxTradesPerDay.ToString() : "unlimited";
         hud.AppendLine($"ActualExec: {(ActualOrdersEnabled ? "ON" : "OFF")} dataOnly={RichBarDataCollectionOnly || MicrostructureAuditCollectionOnly || FootprintDataCollectionOnly || SweepReclaimDataCollectionOnly || ZoneBehaviorLedgerDataOnly || MarketExecutionTapeDataOnly || CandidateScenarioTapeDataOnly} sent={_replayTradesToday}/{dailyTradeLimitText} exits={_replayExitsToday} slots={activeExecutions.Count}/2 pos={GetCurrentAccountPosition():0.##} cleanup={cleanupCount}");
         var dailyTarget = _snapshot?.ExecutionProfile.DailyTargetDollars ?? 0m;
-        hud.AppendLine($"Today: TP={_replayTpToday} SL={_replaySlToday} Other={_replayOtherExitToday} NetR={_replayDailyR:0.00} Gross=${_replayDailyPnlDollars:0.##} AccountNet=${_liveAccountDailyNetPnlDollars:0.##} target=${dailyTarget:0.##} loss=${_actualDailyLossLimitDollars:0.##}");
-        hud.AppendLine($"Week: {_liveAccountPnlWeekStart:MM-dd} AccountNet=${_liveAccountWeeklyNetPnlDollars:0.##} LongNet=${_liveLongWeeklyNetPnlDollars:0.##} longGate={(IsWeeklyLongLossGateActive(out _) ? "BLOCKED" : "OPEN")} limit=-${_actualWeeklyLongLossLimitDollars:0.##}");
+        hud.AppendLine($"Today: TP={_replayTpToday} SL={_replaySlToday} Other={_replayOtherExitToday} NetR={_replayDailyR:0.00} Gross=${_replayDailyPnlDollars:0.##} AccountNet=${_liveAccountDailyNetPnlDollars:0.##} target=${dailyTarget:0.##} lossLimit=OFF");
+        hud.AppendLine($"Week: {_liveAccountPnlWeekStart:MM-dd} AccountNet=${_liveAccountWeeklyNetPnlDollars:0.##} LongNet=${_liveLongWeeklyNetPnlDollars:0.##} longGate=OFF");
         var latency = Connector?.LatencyManager;
         TimeSpan? lastMarketDataSilence = latency?.LastMarketDataReceptionTimeUtc is DateTime lastMarketDataUtc
             ? DateTime.UtcNow - lastMarketDataUtc
@@ -10757,12 +11001,12 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         AppendEsOptionsProxyHud(hud);
         var compact = new StringBuilder();
         compact.AppendLine($"{StrategyVersions.StrategyVersion} | {Security?.Code} | {(_manualAlertEnabled ? "ASSIST" : ActualOrdersEnabled ? "AUTO" : "OBSERVE")}");
-        compact.AppendLine($"Exec: {(IsEsOptionsSource ? "SOURCE ONLY (no orders)" : _manualInterventionLatch ? "BLOCKED: MANUAL LOCK" : _liveReadinessBlocked ? "BLOCKED: " + _liveReadinessBlockReason : _latencyGateActive ? "BLOCKED: LATENCY" : globexLocked ? "BLOCKED: SESSION" : !ActualOrdersEnabled ? "ORDERS OFF" : "ARMED (signal gates still apply)")}");
+        compact.AppendLine($"Exec: {(IsEsOptionsSource && !IsEsOptionsTradingChart ? "SOURCE ONLY (no orders)" : _manualInterventionLatch ? "BLOCKED: MANUAL LOCK" : _liveReadinessBlocked ? "BLOCKED: " + _liveReadinessBlockReason : _latencyGateActive ? "BLOCKED: LATENCY" : globexLocked ? "BLOCKED: SESSION" : !ActualOrdersEnabled ? "ORDERS OFF" : "ARMED (signal gates still apply)")}");
         compact.AppendLine($"Today {_replayTradesToday}/{dailyTradeLimitText} | Net ${_liveAccountDailyNetPnlDollars:0.##} | pos {GetCurrentAccountPosition():0.##}");
         compact.AppendLine($"Regime {regime.Regime} | zones {_activeZoneCount} | slots {activeExecutions.Count}/2");
         EsOptionsProxySnapshot esHud;
         lock (_esOptionsProxySync) esHud = _esOptionsProxy;
-        var esClock = IsHistoricalReplayTime(candle.Time) ? DateTime.SpecifyKind(candle.Time, DateTimeKind.Utc) : DateTime.UtcNow;
+        var esClock = IsHistoricalOptionsContext(candle.Time) ? DateTime.SpecifyKind(candle.Time, DateTimeKind.Utc) : DateTime.UtcNow;
         var esAge = Math.Max(0, (esClock - esHud.CapturedAtUtc).TotalSeconds);
         var esFresh = esHud.CapturedAtUtc <= esClock && esAge <= 90;
         var quotesFresh = esHud.EvidenceSchema < 2 || esHud.OptionQuotesObservedAtUtc is { } quoteAt && quoteAt <= esClock && esClock - quoteAt <= TimeSpan.FromSeconds(90);
@@ -10963,7 +11207,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         if (ChartInfo is null || _recentReplayExecutions.Count == 0)
             return;
 
-        var maxVisible = ActualMaxVisibleOrders <= 0 ? 1 : ActualMaxVisibleOrders;
+        var maxVisible = VisibleOrderLimit;
         var drawn = 0;
         foreach (var execution in _recentReplayExecutions.OrderByDescending(IsReplayExecutionActive).ThenByDescending(x => x.CreatedTime))
         {
@@ -10987,7 +11231,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         if (_historicalArchiveScope == scope) return;
         _historicalArchiveScope = scope;
         var directory = _researchLogger?.DirectoryPath ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ATAS", "StrategyLogs", "OPFStrategyV1");
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), StrategyVersions.PlatformDataDirectory, "StrategyLogs", "OPFStrategyV1");
         try
         {
             var archive = HistoricalExecutionArchive.Load(directory, account, product);
@@ -11009,11 +11253,11 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         var drawn = ShowActualOrderLines ? _recentReplayExecutions.Count(ShouldDrawActualExecution) : 0;
         foreach (var item in _archivedHistoricalExecutions)
         {
-            if (drawn >= Math.Max(1, ActualMaxVisibleOrders)) break;
+            if (drawn >= VisibleOrderLimit) break;
             if (ShowActualOrderLines && currentIds.Contains(item.TradeId)) continue;
             var entryBar = HistoricalOrderBar(item.EntryTime);
             var exitBar = HistoricalOrderBar(item.ExitTime);
-            if (entryBar < 0 || exitBar < 0 || ActualLineLookbackBars > 0 && _lastSeenBar - exitBar > ActualLineLookbackBars) continue;
+            if (entryBar < 0 || exitBar < 0 || HistoricalOrderLookback > 0 && _lastSeenBar - exitBar > HistoricalOrderLookback) continue;
             var x1 = ChartInfo.GetXByBar(entryBar, true);
             var x2 = ChartInfo.GetXByBar(exitBar, true);
             var y1 = (int)ChartInfo.GetYByPrice(item.EntryPrice, false);
@@ -11054,7 +11298,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
             return false;
         if (execution.ExitCompleted && execution.EntryFilledQty <= 0m)
             return false;
-        if (execution.ExitCompleted && execution.ExitBar.HasValue && ActualLineLookbackBars > 0 && _lastSeenBar - execution.ExitBar.Value > ActualLineLookbackBars)
+        if (execution.ExitCompleted && execution.ExitBar.HasValue && HistoricalOrderLookback > 0 && _lastSeenBar - execution.ExitBar.Value > HistoricalOrderLookback)
             return false;
         return true;
     }
@@ -11256,10 +11500,6 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         public DateTime? RealtimeObservedAt { get; set; }
     }
 
-    private sealed record PendingSignificantZoneFirstTouch(
-        CandidateSignal Signal,
-        SignificantZoneFirstTouchEntry Entry);
-
     private sealed record PendingFailureReversePreEntryWideShort(
         CandidateSignal Signal,
         OpfCandle OriginCandle,
@@ -11327,6 +11567,7 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
 
     private sealed class ReplayExecutionState
     {
+        public bool ScalpFillCounted;
         public ReplayExecutionState(
             string tradeId,
             string signalId,
@@ -11446,6 +11687,10 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         public decimal ExitAvgPrice { get; set; }
         public bool BracketSubmitted { get; set; }
         public bool ExitCompleted { get; set; }
+        public bool LiveExitReconcilePendingV221 { get; set; }
+        public bool LiveExitMismatchReportedV221 { get; set; }
+        public DateTime LiveExitMismatchLastLoggedUtcV221 { get; set; }
+        public string LiveExitReconcileRoleV221 { get; set; } = string.Empty;
         public bool FeishuEntryNotificationQueued { get; set; }
         public bool FeishuExitNotificationQueued { get; set; }
         public int? ExitBar { get; set; }
@@ -11456,6 +11701,8 @@ public sealed partial class OpeningPullbackFailureStrategy : ChartStrategy
         public bool ProtectionCleanupDone { get; set; }
         public bool ProtectionCleanupInProgress { get; set; }
         public bool EntryAbortPending { get; set; }
+        public bool ScalpIocRemainderCancelScheduled { get; set; }
+        public bool ScalpIocRemainderCancelRequested { get; set; }
         public bool PartialEntryFinalizeScheduled { get; set; }
         public bool ReplayStopExitPending { get; set; }
         public decimal GlobexCloseoutReferencePriceV184 { get; set; }

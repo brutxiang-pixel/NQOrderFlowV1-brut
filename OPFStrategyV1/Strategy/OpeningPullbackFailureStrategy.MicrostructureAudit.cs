@@ -31,6 +31,7 @@ public sealed partial class OpeningPullbackFailureStrategy
         base.OnNewTrade(trade);
         RecordMicrostructureEvent("OnNewTrade", trade);
         RecordFootprintTrade(trade);
+        RecordTrappedZoneTrade(trade, fromBatch: false);
         RecordZoneBehaviorTrade(trade);
         RecordMarketExecutionTapeTrade(trade);
         RecordEntryTrade(trade);
@@ -44,6 +45,7 @@ public sealed partial class OpeningPullbackFailureStrategy
         foreach (var trade in batch)
         {
             RecordMicrostructureEvent("OnNewTrades", trade);
+            RecordTrappedZoneTrade(trade, fromBatch: true);
             UpdateActiveProtectionObservation(trade.Price, trade.Time);
         }
     }
@@ -51,6 +53,7 @@ public sealed partial class OpeningPullbackFailureStrategy
     protected override void MarketDepthChanged(MarketDataArg depth)
     {
         base.MarketDepthChanged(depth);
+        ObserveScalpDepth(depth);
         RecordMicrostructureEvent("MarketDepthChanged", depth);
     }
 
@@ -59,12 +62,16 @@ public sealed partial class OpeningPullbackFailureStrategy
         var batch = depths as ICollection<MarketDataArg> ?? depths.ToArray();
         base.MarketDepthsChanged(batch);
         foreach (var depth in batch)
+        {
+            ObserveScalpDepth(depth);
             RecordMicrostructureEvent("MarketDepthsChanged", depth);
+        }
     }
 
     protected override void OnBestBidAskChanged(MarketDataArg depth)
     {
         base.OnBestBidAskChanged(depth);
+        ObserveScalpQuote(depth);
         UpdateMicrostructureBestQuote(depth);
         RecordMicrostructureEvent("OnBestBidAskChanged", depth);
     }

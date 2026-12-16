@@ -6,7 +6,18 @@
     <Nullable>enable</Nullable>
     <UseWindowsForms>true</UseWindowsForms>
     <ATASPlatformDir>$(MSBuildProgramFiles32)\ATAS Platform</ATASPlatformDir>
+    <Version>2.29.0</Version>
+    <FileVersion>2.29.0.0</FileVersion>
     <NoWarn>$(NoWarn);MSB3277</NoWarn>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(BuildForATASX)' == 'true'">
+    <ATASPlatformDir Condition="'$(ATASXDir)' == ''">$(ProgramW6432)\ATAS X</ATASPlatformDir>
+    <ATASPlatformDir Condition="'$(ATASXDir)' != ''">$(ATASXDir)</ATASPlatformDir>
+    <DefineConstants>$(DefineConstants);OPF_ATAS_X</DefineConstants>
+    <OutputPath>bin\ATASX\$(Configuration)\</OutputPath>
+    <Version>3.0.0-preview.26</Version>
+    <FileVersion>3.0.0.26</FileVersion>
   </PropertyGroup>
 
   <ItemGroup>
@@ -52,7 +63,7 @@
   <Target Name="BackupBeforeDeploy" BeforeTargets="CopyToATAS" Condition="'$(DeployToATAS)' == 'true' and '$(RunRepositorySnapshot)' == 'true'">
     <Exec Command="node &quot;$(MSBuildProjectDirectory)\..\tools\Backup\snapshot.cjs&quot; before-deploy" />
   </Target>
-  <Target Name="CopyToATAS" AfterTargets="Build" Condition="'$(DeployToATAS)' == 'true'">
+  <Target Name="CopyToATAS" AfterTargets="Build" Condition="'$(DeployToATAS)' == 'true' and '$(BuildForATASX)' != 'true'">
     <Copy SourceFiles="$(TargetPath)"
           DestinationFolder="$(APPDATA)\ATAS\Strategies"
           OverwriteReadOnlyFiles="true" />

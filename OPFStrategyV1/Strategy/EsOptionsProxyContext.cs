@@ -8,6 +8,8 @@ using System.ComponentModel;
 using OPFStrategyV1.Core.MarketData;
 using OPFStrategyV1.Core.Signals;
 using OPFStrategyV1.Core.Versions;
+using OFT.Platform.Core.Providers.Interfaces;
+using Utils.Common.Collections.Synchronized;
 
 namespace OPFStrategyV1.Strategy;
 
@@ -35,6 +37,8 @@ public sealed partial class OpeningPullbackFailureStrategy
     private readonly Dictionary<string, DateTime> _esQuoteReceived = new(StringComparer.OrdinalIgnoreCase);
     private decimal? _esObservedPrice;
     private DateTime? _esPriceReceived;
+    private const string EsOptionChainSource = "RITHMIC_ES_OPTION_CHAIN_RESPONSE";
+    private IDataFeedConnector? _rithmicOptionsConnector;
 
     [Category("OPF Options")]
     [DisplayName("Enable ES Options Entry Gate")]
@@ -42,11 +46,25 @@ public sealed partial class OpeningPullbackFailureStrategy
 
     private static string OptionsProxyArchivePath => Path.Combine(GexConfigDirectory(), "OPF_es_options_proxy.jsonl");
     private static string OptionsProxyLatestPath => Path.Combine(GexConfigDirectory(), "OPF_es_options_proxy_latest.json");
+
+    private EsOptionsProxySnapshot ReadEsOptionsProxyArchiveAsOf(DateTime decisionUtc)
+    {
+        return OptionsProxySnapshotStore.ReadAsOf(OptionsProxyArchivePath, decisionUtc, EsOptionChainSource);
+    }
     private bool IsEsOptionsSource => _esOptionsChartRoot == "ES";
-    private bool IsEsOptionsConsumer => _esOptionsChartRoot is "NQ" or "MNQ";
+    private bool IsEsOptionsConsumer => _esOptionsChartRoot is "NQ" or "MNQ" or "MES";
+    private bool IsEsOptionsTradingChart => IsEsOptionsSource || IsEsOptionsConsumer;
+
+    private bool IsHistoricalOptionsContext(DateTime time)
+    {
+        DateTime lastTrade;
+        lock (_intradaySync) lastTrade = _lastEntryTradeTime;
+        return ExecutionClock.IsHistorical(time, DateTime.UtcNow, lastTrade == default ? null : lastTrade);
+    }
 
     private void InitializeEsOptionsProxy()
     {
+        if (!IsEsOptionsTradingChart) return;
         _esObservedPrice = null;
         _esPriceReceived = null;
         _esQuoteReceived.Clear();
@@ -55,6 +73,8 @@ public sealed partial class OpeningPullbackFailureStrategy
         try
         {
             saved = OptionsProxySnapshotStore.ReadLatest(OptionsProxyLatestPath);
+            if (saved.Source != EsOptionChainSource)
+                saved = EsOptionsProxySnapshot.Unavailable("waitingForRithmicOptionChain");
             if (saved.HasAnchorFor(OptionsProxyExpiry.ExchangeDate(DateTime.UtcNow), DateTime.UtcNow))
             {
                 _esAnchorTradingDay = saved.AnchorTradingDay;
@@ -67,7 +87,9 @@ public sealed partial class OpeningPullbackFailureStrategy
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { }
         lock (_esOptionsProxySync)
-            _esOptionsProxy = saved.Status == "ModelReady" ? saved : EsOptionsProxySnapshot.Unavailable(IsEsOptionsConsumer ? "waitingForEsSource" : "initializing");
+            _esOptionsProxy = saved.Status == "ModelReady"
+                && !IsEsOptionsSource
+                ? saved : EsOptionsProxySnapshot.Unavailable(IsEsOptionsConsumer ? "waitingForEsSource" : "initializing");
         _ = RunEsOptionsProxyAsync(_esOptionsProxyCancellation.Token);
     }
 
@@ -84,14 +106,20 @@ public sealed partial class OpeningPullbackFailureStrategy
                     lock (_esOptionsProxySync)
                     {
                         token.ThrowIfCancellationRequested();
-                        if (_esOptionsProxyInitStarted && _esOptionsProxyOptions.All(x => OptionsProxyExpiry.ToUtc(x.Expiration, x.Code ?? "") <= DateTime.UtcNow))
+                        var reload = _esOptionsProxyOptions.All(x => OptionsProxyExpiry.ToUtc(x.Expiration, x.Code ?? "") <= DateTime.UtcNow);
+                        reload |= _rithmicOptionsConnector?.IsConnected != true;
+                        if (_esOptionsProxyInitStarted && reload)
                         {
                             ClearEsOptionsSubscriptions();
                             _esOptionsProxyInitStarted = false;
                             expired = true;
                         }
                     }
-                    if (expired) SetEsOptionsProxyTransient("seriesExpiredReloading");
+                    if (expired)
+                    {
+                        lock (_esOptionsProxySync)
+                            SetEsOptionsProxy(EsOptionsProxySnapshot.Unavailable("optionFeedReloading"));
+                    }
                 }
                 if (IsEsOptionsSource && !_esOptionsProxyInitStarted)
                 {
@@ -120,13 +148,15 @@ public sealed partial class OpeningPullbackFailureStrategy
         try
         {
             var replayTime = _lastResearchCandle?.Time;
-            var context = replayTime.HasValue && IsHistoricalReplayTime(replayTime.Value)
-                ? OptionsProxySnapshotStore.ReadAsOf(OptionsProxyArchivePath, DateTime.SpecifyKind(replayTime.Value, DateTimeKind.Utc))
+            var context = replayTime.HasValue && IsHistoricalOptionsContext(replayTime.Value)
+                ? ReadEsOptionsProxyArchiveAsOf(DateTime.SpecifyKind(replayTime.Value, DateTimeKind.Utc))
                 : OptionsProxySnapshotStore.ReadLatest(OptionsProxyLatestPath);
+            if (!(replayTime.HasValue && IsHistoricalOptionsContext(replayTime.Value)) &&
+                context.Status == "ModelReady" && context.Source != EsOptionChainSource)
+                context = EsOptionsProxySnapshot.Unavailable("waitingForRithmicOptionChain");
             lock (_esOptionsProxySync)
             {
                 token.ThrowIfCancellationRequested();
-                if (context.Status is "ModelReady" or "PriceReady" || _esOptionsProxy.Status != "ModelReady")
                     SetEsOptionsProxy(context);
             }
         }
@@ -142,6 +172,7 @@ public sealed partial class OpeningPullbackFailureStrategy
 
     private async Task InitializeEsOptionsProxyAsync(CancellationToken token, CancellationToken lifetime)
     {
+        var phase = "chartOptionsProvider";
         void State(EsOptionsProxySnapshot state)
         {
             if (lifetime.IsCancellationRequested) return;
@@ -154,44 +185,101 @@ public sealed partial class OpeningPullbackFailureStrategy
         }
         try
         {
-            State(EsOptionsProxySnapshot.Unavailable("loadingSeries"));
             var provider = DataProvider?.OptionsDataProvider;
-            if (provider is null || !provider.IsAvailable) { State(EsOptionsProxySnapshot.Unavailable("providerUnavailable")); return; }
+            if (provider?.IsAvailable != true)
+            {
+                State(EsOptionsProxySnapshot.Unavailable("chartOptionsProviderUnavailable"));
+                return;
+            }
+
+            phase = "verifyRithmicRoute";
+            var instrument = Security is { } security && FindAccountTradingCore() is IInstrumentProvider instruments
+                ? instruments.TryGetInstrument(security)
+                : null;
+            var routes = instrument?.SecuritiesByConnector.Sync(securities => securities
+                .Where(x => x.Value is not null && x.Key.IsConnected &&
+                    x.Key is IOptionsDataFeed { IsOptionsDataUnavailable: false })
+                .ToArray());
+            if (routes is not { Length: > 0 })
+            {
+                State(EsOptionsProxySnapshot.Unavailable("waitingForRithmicEsContract"));
+                return;
+            }
+            if (routes.Any(x => x.Key.GetType().Assembly.GetName().Name != "OFT.Rithmic"))
+            {
+                State(EsOptionsProxySnapshot.Unavailable("chartOptionsRouteNotRithmicOnly"));
+                return;
+            }
+
+            phase = "getRithmicSeries";
+            State(EsOptionsProxySnapshot.Unavailable("loadingRithmicSeries"));
             var series = await provider.GetOptionSeriesAsync(token).WaitAsync(token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
-            var selected = series.Where(x => x.Expiration.Date >= OptionsProxyExpiry.ExchangeDate(DateTime.UtcNow)).OrderBy(x => x.Expiration).FirstOrDefault();
-            if (selected.Equals(default(OptionSeries))) { State(EsOptionsProxySnapshot.Unavailable("noFutureSeries")); return; }
+            var exchangeDate = OptionsProxyExpiry.ExchangeDate(DateTime.UtcNow);
+            var chain = Array.Empty<Security>();
             State(EsOptionsProxySnapshot.Unavailable("loadingChain"));
-            var chain = (await provider.GetOptionsAsync(selected, token).WaitAsync(token).ConfigureAwait(false))
-                .Where(IsEsOrSpxOption).Where(x => x.StrikePrice is > 0 && x.OptionType is not null).ToArray();
-            token.ThrowIfCancellationRequested();
+            phase = "getRithmicChain";
+            foreach (var candidate in series.Where(x => x.Expiration.Date >= exchangeDate).OrderBy(x => x.Expiration))
+            {
+                var contracts = await provider.GetOptionsAsync(candidate, token).WaitAsync(token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                var now = DateTime.UtcNow;
+                chain = contracts.Where(IsEsOrSpxOption).Where(x => x.StrikePrice is > 0 && x.OptionType is not null &&
+                    OptionsProxyExpiry.ToUtc(x.Expiration, x.Code ?? "") > now).ToArray();
+                if (chain.Length > 0) break;
+            }
+            if (chain.Length == 0) { State(EsOptionsProxySnapshot.Unavailable("noUnexpiredEsOptionChain")); return; }
+            var route = routes.FirstOrDefault(x => x.Key.IsConnected && chain.Length > 0 &&
+                chain.All(option => ReferenceEquals(option.UnderlyingSecurity, x.Value)));
+            if (chain.Length > 0 && route.Key is null)
+            {
+                State(EsOptionsProxySnapshot.Unavailable("rithmicChainOriginUnverified"));
+                return;
+            }
+            phase = "subscribeRithmicQuotes";
+            string? subscriptionError = null;
             var reference = OptionUnderlyingPrice(chain);
             var options = reference.HasValue
                 ? chain.OrderBy(x => Math.Abs(x.StrikePrice!.Value - reference.Value)).Take(240).ToArray()
                 : chain.Take(240).ToArray();
-            if (options.Length == 0) { State(EsOptionsProxySnapshot.Unavailable("providerReturnedNoEsSpxOptions")); return; }
             foreach (var option in options)
             {
                 token.ThrowIfCancellationRequested();
                 lock (_esOptionsProxySync)
                 {
                 token.ThrowIfCancellationRequested();
-                _esOptionsProxyOptions.Add(option);
                 try
                 {
                     var subscription = provider.SubscribeToOption(option);
                     if (subscription is null) continue;
+                    if (!ReferenceEquals(subscription.Option, option))
+                    {
+                        subscription.Dispose();
+                        subscriptionError ??= "subscriptionOptionMismatch";
+                        continue;
+                    }
+                    _rithmicOptionsConnector = route.Key;
+                    _esOptionsProxyOptions.Add(option);
                     subscription.Changed += OnEsOptionsProxyQuoteChanged;
                     _esOptionsProxySubscriptions[ProxyOptionKey(option)] = subscription;
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    subscriptionError ??= ex.GetType().Name;
+                }
                 }
             }
             lock (_esOptionsProxySync)
             {
                 token.ThrowIfCancellationRequested();
                 _esOptionsProxyInitStarted = _esOptionsProxySubscriptions.Count > 0;
-                RecalculateEsOptionsProxy(selected.Expiration);
+                if (!_esOptionsProxyInitStarted)
+                {
+                    State(EsOptionsProxySnapshot.Unavailable($"initFailed:{phase}:{subscriptionError ?? "noSubscriptions"}"));
+                    return;
+                }
+                phase = "recalculateRithmicModel";
+                RecalculateEsOptionsProxy(_esOptionsProxyOptions.Min(x => x.Expiration));
             }
         }
         catch (OperationCanceledException)
@@ -200,7 +288,7 @@ public sealed partial class OpeningPullbackFailureStrategy
         }
         catch (Exception ex)
         {
-            SetEsOptionsProxyTransient($"initFailed:{ex.GetType().Name}");
+            SetEsOptionsProxyTransient($"initFailed:{phase}:{ex.GetType().Name}");
         }
         finally
         {
@@ -217,6 +305,7 @@ public sealed partial class OpeningPullbackFailureStrategy
         return System.Text.RegularExpressions.Regex.IsMatch(text ?? string.Empty, @"^ES(?=$|[^A-Z]|[FGHJKMNQUVXZ][0-9])", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
     }
 
+
     private void OnEsOptionsProxyQuoteChanged(IOptionQuoteSubscription subscription)
     {
         lock (_esOptionsProxySync)
@@ -231,6 +320,11 @@ public sealed partial class OpeningPullbackFailureStrategy
 
     private void RecalculateEsOptionsProxy(DateTime expiration)
     {
+        if (_rithmicOptionsConnector?.IsConnected != true)
+        {
+            SetEsOptionsProxy(EsOptionsProxySnapshot.Unavailable("rithmicOptionsDisconnected"));
+            return;
+        }
         foreach (var option in _esOptionsProxyOptions)
         {
             var summaryOi = _esOptionsProxySubscriptions.GetValueOrDefault(ProxyOptionKey(option))?.Summary?.OpenInterest;
@@ -302,6 +396,7 @@ public sealed partial class OpeningPullbackFailureStrategy
         }
         var concentrations = exposures.GroupBy(x => x.Option.StrikePrice!.Value)
             .Select(g => (Strike: g.Key, Exposure: g.Sum(x => x.Exposure))).OrderByDescending(x => x.Exposure).ToArray();
+        var totalConcentrationExposure = concentrations.Sum(x => x.Exposure);
         var coverage = (decimal)exposures.Count / Math.Max(_esOptionsProxyOptions.Count, 1);
         var now = DateTime.UtcNow;
         while (_esOptionsPriceHistory.Count > 1 && now - _esOptionsPriceHistory.Peek().Time > TimeSpan.FromSeconds(315))
@@ -318,7 +413,7 @@ public sealed partial class OpeningPullbackFailureStrategy
         }
         var atmReady = exposures.Any(x => x.Option.StrikePrice == atm && x.Option.OptionType == OptionTypes.Call) &&
             exposures.Any(x => x.Option.StrikePrice == atm && x.Option.OptionType == OptionTypes.Put);
-        SetEsOptionsProxy(new EsOptionsProxySnapshot("ModelReady", "ES_OPTION_CHAIN_RESPONSE", "ES", now, expiration, atm, callWall, putWall, zeroGamma, expectedMove, normalizedGamma, regime, coverage, "UnsignedGammaOi", "Gamma*OI concentrations; dealer sign unknown; observed ES response")
+        SetEsOptionsProxy(new EsOptionsProxySnapshot("ModelReady", EsOptionChainSource, "ES", now, expiration, atm, callWall, putWall, zeroGamma, expectedMove, normalizedGamma, regime, coverage, "UnsignedGammaOi", "Gamma*OI concentrations; dealer sign unknown; observed ES response")
         {
             EvidenceSchema = 2,
             UnderlyingObservedAtUtc = _esPriceReceived,
@@ -341,7 +436,8 @@ public sealed partial class OpeningPullbackFailureStrategy
             ExpectedMoveAnchor = _esExpectedMoveAnchor,
             ExpectedMoveAtAnchor = _esExpectedMoveAtAnchor,
             GammaConcentrationStrike = concentrations[0].Strike,
-            GammaConcentrationShare = (decimal)(concentrations[0].Exposure / concentrations.Sum(x => x.Exposure))
+            GammaConcentrationShare = (decimal)(concentrations[0].Exposure / totalConcentrationExposure),
+            GammaConcentrationTotalExposure = double.IsFinite(totalConcentrationExposure) ? totalConcentrationExposure : null
         });
     }
 
@@ -383,20 +479,22 @@ public sealed partial class OpeningPullbackFailureStrategy
 
     private void SetEsOptionsProxy(EsOptionsProxySnapshot snapshot)
     {
-        if (IsEsOptionsSource && snapshot.Status == "Unavailable" && _esObservedPrice is > 0m && _esPriceReceived is { } received)
-            snapshot = _esOptionsProxy with { Status = "PriceReady", EvidenceSchema = 2, CapturedAtUtc = received,
-                UnderlyingObservedAtUtc = received, UnderlyingPrice = _esObservedPrice, Detail = snapshot.Detail };
         var previous = _esOptionsProxy;
-        _esOptionsProxy = snapshot;
         var now = DateTime.UtcNow;
+        if (IsEsOptionsSource && snapshot.Status == "Unavailable")
+            snapshot = snapshot with { Source = EsOptionChainSource };
+        var statusChanged = previous.Status != snapshot.Status || previous.Source != snapshot.Source;
+        var publish = statusChanged || now - _esOptionsProxyLastPublishUtc >= TimeSpan.FromSeconds(1);
+        _esOptionsProxy = snapshot;
         var changed = previous.Status != snapshot.Status || previous.Regime != snapshot.Regime || previous.CallWallProxy != snapshot.CallWallProxy || previous.PutWallProxy != snapshot.PutWallProxy || previous.ZeroGammaProxy != snapshot.ZeroGammaProxy;
-        if (IsEsOptionsSource && snapshot.Status is ("ModelReady" or "PriceReady") &&
-            !(_lastResearchCandle is { } replayCandle && IsHistoricalReplayTime(replayCandle.Time)) &&
-            now - _esOptionsProxyLastPublishUtc >= TimeSpan.FromSeconds(1))
+        if (IsEsOptionsSource &&
+            publish &&
+            !(_lastResearchCandle is { } replayCandle && IsHistoricalReplayTime(replayCandle.Time)))
         {
             try
             {
                 var archive = now - _esOptionsProxyLastArchiveUtc >= TimeSpan.FromSeconds(5);
+                archive = statusChanged || (archive && snapshot.Status != "Unavailable");
                 OptionsProxySnapshotStore.Publish(OptionsProxyLatestPath, OptionsProxyArchivePath, snapshot, archive);
                 _esOptionsProxyLastPublishUtc = now;
                 if (archive) _esOptionsProxyLastArchiveUtc = now;
@@ -439,19 +537,25 @@ public sealed partial class OpeningPullbackFailureStrategy
 
     private void AppendEsOptionsProxyHud(StringBuilder hud)
     {
+        if (_esOptionsChartRoot is "GC" or "MGC")
+        {
+            hud.AppendLine("ES OptProxy: N/A | Local signals");
+            return;
+        }
         EsOptionsProxySnapshot s;
         lock (_esOptionsProxySync) s = _esOptionsProxy;
-        var replay = _lastResearchCandle is { } candle && IsHistoricalReplayTime(candle.Time);
+        var replay = _lastResearchCandle is { } candle && IsHistoricalOptionsContext(candle.Time);
         var clock = replay ? DateTime.SpecifyKind(_lastResearchCandle!.Time, DateTimeKind.Utc) : DateTime.UtcNow;
         if (replay)
         {
-            try { s = OptionsProxySnapshotStore.ReadAsOf(OptionsProxyArchivePath, clock); }
+            try { s = ReadEsOptionsProxyArchiveAsOf(clock); }
             catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
             { s = EsOptionsProxySnapshot.Unavailable($"replayArchiveUnavailable:{ex.GetType().Name}"); }
         }
         var age = clock - s.CapturedAtUtc;
         var freshness = s.Status is not ("ModelReady" or "PriceReady") ? "UNAVAILABLE" : age.TotalSeconds < 0 ? "FUTURE" : age.TotalSeconds <= 15 ? "LIVE" : age.TotalSeconds <= 90 ? "DELAYED" : "STALE";
-        hud.AppendLine($"ES OptProxy [{StrategyVersions.StrategyVersion}]: {(IsEsOptionsSource ? "SourceOnly" : "Consumer")} {s.Status}");
+        var role = IsEsOptionsSource ? (IsEsOptionsTradingChart ? "Source + Trading" : "SourceOnly") : "Consumer";
+        hud.AppendLine($"ES OptProxy [{StrategyVersions.StrategyVersion}]: {role} {s.Status}");
         hud.AppendLine($"ES OptProxy mode={(replay ? "REPLAY-ASOF" : "LIVE")} clock(BJT)={clock.AddHours(8):MM-dd HH:mm:ss}");
         hud.AppendLine($"ES OptProxy {freshness} age={Math.Max(0, age.TotalSeconds):0}s coverage={s.Coverage:P0}");
         hud.AppendLine($"ES quality ATM={s.AtmQuotesReady} local={s.LocalQuoteCoverage:P0} call={s.CallQuoteCoverage:P0} put={s.PutQuoteCoverage:P0}");
@@ -485,12 +589,15 @@ public sealed partial class OpeningPullbackFailureStrategy
         {
         ClearEsOptionsSubscriptions();
         _esOptionsProxyInitStarted = false;
+        if (IsEsOptionsSource) SetEsOptionsProxy(EsOptionsProxySnapshot.Unavailable("esSourceStopped"));
         }
     }
 
     private void ClearEsOptionsSubscriptions()
     {
         foreach (var subscription in _esOptionsProxySubscriptions.Values) subscription.Changed -= OnEsOptionsProxyQuoteChanged;
+        foreach (var subscription in _esOptionsProxySubscriptions.Values) subscription.Dispose();
+        _rithmicOptionsConnector = null;
         _esOptionsProxySubscriptions.Clear();
         _esQuoteReceived.Clear();
         _esOptionsProxyOptions.Clear();
@@ -513,7 +620,9 @@ public sealed partial class OpeningPullbackFailureStrategy
             var m1 = _esOptionsPriceHistory.LastOrDefault(x => now - x.Time >= TimeSpan.FromSeconds(60));
             var m5 = _esOptionsPriceHistory.LastOrDefault(x => now - x.Time >= TimeSpan.FromSeconds(300));
             var ready = _esOptionsProxy.Status == "ModelReady" && _esOptionsProxy.OptionQuotesObservedAtUtc is { } quotes && now - quotes <= TimeSpan.FromSeconds(90);
-            SetEsOptionsProxy(_esOptionsProxy with { Status = ready ? "ModelReady" : "PriceReady", EvidenceSchema = 2,
+            ready &= _rithmicOptionsConnector?.IsConnected == true;
+            var baseSnapshot = ready ? _esOptionsProxy : EsOptionsProxySnapshot.Unavailable(_esOptionsProxy.Detail) with { Source = EsOptionChainSource };
+            SetEsOptionsProxy(baseSnapshot with { Status = ready ? "ModelReady" : "PriceReady", EvidenceSchema = 2,
                 CapturedAtUtc = now, Underlying = "ES", UnderlyingPrice = price, UnderlyingObservedAtUtc = now,
                 UnderlyingPrice60sAgo = m1.Time == default ? null : m1.Price, PriceReferenceAtUtc = m1.Time == default ? null : m1.Time,
                 UnderlyingPrice5mAgo = m5.Time == default ? null : m5.Price, Price5mReferenceAtUtc = m5.Time == default ? null : m5.Time,
@@ -524,21 +633,22 @@ public sealed partial class OpeningPullbackFailureStrategy
 
     private string? OptionsEntryGateReason(CandidateSignal signal, OpfCandle candle, string path, decimal risk)
     {
-        if (path is "NativeIcebergReaction" or "CrossMarketIcebergOrderFlowReaction") return null;
-        if (IsEsOptionsSource) return "OptionsGate:EsSourceOnly";
+        if (IsIcebergExecutionPath(path)) return null;
+        if (_esOptionsChartRoot is "GC" or "MGC")
+            return path is "BreakawayFvg_Qualified" or "FailureReverse_RetestFailed" ? null : "OptionsGate:NotApplicableToMetals";
         if (!EnableEsOptionsEntryGate) return null;
-        if (!IsEsOptionsConsumer) return "OptionsGate:UnsupportedPhaseOneInstrument";
+        if (!IsEsOptionsTradingChart) return "OptionsGate:UnsupportedInstrument";
         RefreshEsOptionsSharedContext();
         EsOptionsProxySnapshot context;
         lock (_esOptionsProxySync) context = _esOptionsProxy;
-        var historical = IsHistoricalReplayTime(candle.Time);
+        var historical = IsHistoricalOptionsContext(candle.Time);
         var decisionUtc = historical ? DateTime.SpecifyKind(candle.Time, DateTimeKind.Utc) : DateTime.UtcNow;
         if (historical)
         {
             context = EsOptionsProxySnapshot.Unavailable("asOfSnapshotMissing");
             try
             {
-                context = OptionsProxySnapshotStore.ReadAsOf(OptionsProxyArchivePath, decisionUtc);
+                context = ReadEsOptionsProxyArchiveAsOf(decisionUtc);
             }
             catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
             {

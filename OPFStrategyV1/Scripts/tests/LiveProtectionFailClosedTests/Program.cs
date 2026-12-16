@@ -29,9 +29,77 @@ foreach (var testCase in cases)
 
 Console.WriteLine($"PASS LiveProtectionFailClosedGuard cases={cases.Length}");
 
+await LiveProtectionFailClosedGuard.AwaitRegistrationAsync(Task.CompletedTask, TimeSpan.FromSeconds(1));
+var pendingRegistration = new TaskCompletionSource();
+try
+{
+    await LiveProtectionFailClosedGuard.AwaitRegistrationAsync(pendingRegistration.Task, TimeSpan.FromMilliseconds(20));
+    throw new InvalidOperationException("Unacknowledged protection registration must time out");
+}
+catch (TimeoutException) { }
+pendingRegistration.SetException(new InvalidOperationException("late registration failure"));
+try
+{
+    await LiveProtectionFailClosedGuard.AwaitRegistrationAsync(Task.FromException(new InvalidOperationException("rejected")), TimeSpan.FromSeconds(1));
+    throw new Exception("Registration rejection must propagate");
+}
+catch (InvalidOperationException ex) when (ex.Message == "rejected") { }
+Console.WriteLine("PASS registration success, timeout, late failure and rejection");
+foreach (var state in new[] { "None", "Rejected", "Failed", "Canceled" })
+    if (LiveProtectionFailClosedGuard.RegistrationAcknowledged(state))
+        throw new InvalidOperationException($"Unconfirmed registration accepted: {state}");
+foreach (var state in new[] { "Active", "Done" })
+    if (!LiveProtectionFailClosedGuard.RegistrationAcknowledged(state))
+        throw new InvalidOperationException($"Confirmed registration rejected: {state}");
+Console.WriteLine("PASS registration acknowledgement excludes None and failures");
+var cqgFirst = new TaskCompletionSource<bool>();
+var secondSubmitted = false;
+var pair = LiveProtectionFailClosedGuard.RegisterPairAsync(
+    () => cqgFirst.Task,
+    () => { secondSubmitted = true; cqgFirst.SetResult(true); return Task.FromResult(true); });
+if (!await pair.WaitAsync(TimeSpan.FromSeconds(1)) || !secondSubmitted)
+    throw new InvalidOperationException("CQG OCO pair must submit sibling before waiting for first acknowledgement");
+if (await LiveProtectionFailClosedGuard.RegisterPairAsync(() => Task.FromResult(false), () => Task.FromResult(true)))
+    throw new InvalidOperationException("One rejected OCO leg must fail the pair");
+Console.WriteLine("PASS CQG buffered OCO pair and single-leg rejection");
+
+var positionCases = new[]
+{
+    ("exit-fill-but-account-short-remains", -1m, 0m, false),
+    ("exit-fill-left-reversed-long", 1m, 0m, false),
+    ("account-flat-after-exit", 0m, 0m, true),
+    ("other-managed-long-remains", 1m, 1m, true)
+};
+foreach (var testCase in positionCases)
+{
+    var actual = LiveProtectionFailClosedGuard.AccountPositionMatchesExpected(testCase.Item2, testCase.Item3);
+    if (actual != testCase.Item4)
+        throw new InvalidOperationException($"Assertion failed [{testCase.Item1}]: expected={testCase.Item4} actual={actual}");
+}
+Console.WriteLine($"PASS live exit account-position reconciliation cases={positionCases.Length}");
+
+var residualCases = new[]
+{
+    ("filled-flatten-order-stale-position", true, 1m, 1m, false),
+    ("flat-account", false, 0m, 1m, false),
+    ("execution-flat", false, 1m, 0m, false),
+    ("partial-flatten-with-residual", false, 1m, 1m, true)
+};
+foreach (var testCase in residualCases)
+{
+    var actual = LiveProtectionFailClosedGuard.RequiresEmergencyFlattenResidual(
+        testCase.Item2,
+        testCase.Item3,
+        testCase.Item4);
+    if (actual != testCase.Item5)
+        throw new InvalidOperationException($"Assertion failed [{testCase.Item1}]: expected={testCase.Item5} actual={actual}");
+}
+Console.WriteLine($"PASS emergency-flatten residual race cases={residualCases.Length}");
+
 System.Runtime.Loader.AssemblyLoadContext.Default.Resolving += (context, name) =>
 {
-    var path = System.IO.Path.Combine(@"D:\Program Files (x86)\ATAS Platform", name.Name + ".dll");
+    var sdk = Environment.GetEnvironmentVariable("OPF_TEST_ATAS_SDK") ?? @"D:\Program Files (x86)\ATAS Platform";
+    var path = System.IO.Path.Combine(sdk, name.Name + ".dll");
     return System.IO.File.Exists(path) ? context.LoadFromAssemblyPath(path) : null;
 };
 VerifyIcebergSplitLifecycle();
@@ -360,9 +428,13 @@ if (preflightEnd < entryStart || preflightEnd >= orderCreation)
 var sharedGates = strategySource[entryStart..preflightEnd];
 foreach (var gate in new[] { "ContextEntryReason", "OptionsEntryGateReason", "NqCrossMarketQualityReason",
     "IsReplayExecutionPathEnabled", "IsRestoredPriorityPathAllowed", "ActualExecutionRiskSkipReasons",
-    "IsWeeklyLongLossGateActive", "DailyTradeLimit", "DailyTarget", "DailyLoss", "FullLossLimit", "ConsecutiveLossLimit" })
+    "DailyTradeLimit", "DailyTarget", "FullLossLimit", "ConsecutiveLossLimit" })
     if (!sharedGates.Contains(gate, StringComparison.Ordinal))
         throw new InvalidOperationException("Switch bypassed actual entry gate: " + gate);
+if (sharedGates.Contains("LiveDailyLoss", StringComparison.Ordinal) ||
+    sharedGates.Contains("IsWeeklyLongLossGateActive", StringComparison.Ordinal) ||
+    sharedGates.Contains("DailyLossLimit", StringComparison.Ordinal))
+    throw new InvalidOperationException("Cumulative daily or weekly loss must not block entries.");
 var icebergSource = File.ReadAllText(Path.Combine(projectDirectory.FullName, "Strategy", "OpeningPullbackFailureStrategy.NativeIceberg.cs"));
 var permissionCheck = icebergSource.IndexOf("if (!permitted)", StringComparison.Ordinal);
 var flattenQueue = icebergSource.IndexOf("EnqueueExecutionAction(\"IcebergSwitchFlatten\"", StringComparison.Ordinal);
@@ -378,26 +450,6 @@ if (strategySource.Contains("GlobexCloseout:SL", StringComparison.Ordinal) ||
 }
 
 Console.WriteLine("PASS Globex closeout retains protection on flatten rejection");
-
-var snapshotCreation = strategySource.IndexOf("_snapshot = ConfigSnapshot.Create(", StringComparison.Ordinal);
-var historicalRestore = strategySource.IndexOf("RestoreHistoricalSignificantZones();", StringComparison.Ordinal);
-if (snapshotCreation < 0 || historicalRestore < 0 || historicalRestore < snapshotCreation)
-    throw new InvalidOperationException("Assertion failed [significant-zone-history-restores-after-snapshot]: history restore must run after snapshot creation");
-
-Console.WriteLine("PASS significant zone history startup order");
-
-var historicalZones = new List<SignificantZoneHistoricalReference>
-{
-    new("MNQ", "SZ_RANK_1", "below", TradeSide.Long, 29502m, 29494m, DateTime.UtcNow, 1, SignificantZoneState.Active, 0, SignificantZoneGrade.A, 80m, "test", DateTime.UtcNow),
-    new("MNQ", "SZ_RANK_1", "crosses", TradeSide.Short, 29549m, 29560m, DateTime.UtcNow, 2, SignificantZoneState.Active, 0, SignificantZoneGrade.A, 90m, "test", DateTime.UtcNow),
-    new("MNQ", "SZ_RANK_1", "above", TradeSide.Short, 29580m, 29592m, DateTime.UtcNow, 3, SignificantZoneState.Active, 0, SignificantZoneGrade.A, 70m, "test", DateTime.UtcNow)
-};
-var belowZoneIds = HistoricalSignificantZoneSideSelector.Below(historicalZones, 29551m).Select(x => x.ZoneId).ToArray();
-var aboveZoneIds = HistoricalSignificantZoneSideSelector.Above(historicalZones, 29551m).Select(x => x.ZoneId).ToArray();
-if (!belowZoneIds.SequenceEqual(new[] { "below" }) || !aboveZoneIds.SequenceEqual(new[] { "above" }))
-    throw new InvalidOperationException($"Assertion failed [historical-zone-selector-keeps-one-above-and-below]: below={string.Join(',', belowZoneIds)} above={string.Join(',', aboveZoneIds)}");
-
-Console.WriteLine("PASS historical significant zone side selection");
 
 var gexPath = Path.Combine(Path.GetTempPath(), $"opf-gex-{Guid.NewGuid():N}.json");
 try
@@ -418,35 +470,6 @@ finally
 }
 
 Console.WriteLine("PASS GEX snapshot loader validation");
-
-var shadowZone = new SignificantZone(
-    "shadow-support",
-    TradeSide.Long,
-    101m,
-    100m,
-    DateTime.UtcNow,
-    1,
-    SignificantZoneState.Active,
-    0,
-    new SignificantZoneEvidence(true, true, "test", "test", "ImpulseLiquidityEvidence"));
-var shadow = SignificantZoneShadow.Create("ImpulseLiquidity", 1);
-shadow = SignificantZoneShadowEvaluator.Update(shadowZone, shadow, new OpfCandle(2, DateTime.UtcNow, 102m, 102m, 100.5m, 101.5m, 1m, 0m));
-if (shadow.State != SignificantZoneShadowState.Defending || SignificantZoneShadowEvaluator.ExpectedSide(shadowZone, shadow) != TradeSide.Long)
-    throw new InvalidOperationException("Assertion failed [shadow-zone-first-touch-defending]");
-
-shadow = SignificantZoneShadowEvaluator.Update(shadowZone, shadow, new OpfCandle(3, DateTime.UtcNow, 99.5m, 100m, 98m, 99m, 1m, 0m));
-if (shadow.State != SignificantZoneShadowState.Breached)
-    throw new InvalidOperationException("Assertion failed [shadow-zone-first-breach]");
-
-shadow = SignificantZoneShadowEvaluator.Update(shadowZone, shadow, new OpfCandle(4, DateTime.UtcNow, 99m, 99.5m, 97m, 98.5m, 1m, 0m));
-if (shadow.State != SignificantZoneShadowState.Accepted || SignificantZoneShadowEvaluator.ExpectedSide(shadowZone, shadow) != TradeSide.Short)
-    throw new InvalidOperationException("Assertion failed [shadow-zone-two-close-acceptance]");
-
-shadow = SignificantZoneShadowEvaluator.Update(shadowZone, shadow, new OpfCandle(5, DateTime.UtcNow, 99.5m, 101m, 99m, 100.5m, 1m, 0m));
-if (shadow.State != SignificantZoneShadowState.Reclaimed || SignificantZoneShadowEvaluator.ExpectedSide(shadowZone, shadow) != TradeSide.Long)
-    throw new InvalidOperationException("Assertion failed [shadow-zone-reclaim]");
-
-Console.WriteLine("PASS significant zone shadow lifecycle");
 
 var scheduleCases = new (string Name, DateTime EasternTime, string? Expected)[]
 {
