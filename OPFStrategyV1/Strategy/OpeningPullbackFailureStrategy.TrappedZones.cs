@@ -50,6 +50,10 @@ namespace OPFStrategyV1.Strategy;
 // 2.75 标签显示过滤（Qian 确认）：参数面板 TzLabelFilter 可选
 // 1星及以上/2星及以上（默认）/3星/所有指标；突破/延续视为 2 星级。
 // 纯绘制过滤（DrawTzBarLabels 内），判定/阈值/日志零改动，隐藏照常全记。
+// 2.77 准确性第二批（record-only）：bar_stats schema v9 尾部追加吸收后
+// 1–3 根过程、关键位三件套（POC/价值区边缘/低量缺口，成交量分布暂定
+// 口径待 Qian 定）分层、假突破三特征计数共 32 列；信号/阈值/显示零改动，
+// 事件日志（sig_zone_events）结构不变。判定全在引擎，本层只落行。
 //
 // 硬边界（§1.2）：本文件只做聚合喂数 + 记录 + 历史回填 + 绘制。
 // 不读、不写任何路径的下单/止盈/止损/门禁状态，不进入任何评分；
@@ -77,7 +81,7 @@ public enum TzLabelDisplayFilter
 
 public sealed partial class OpeningPullbackFailureStrategy
 {
-    private const int TzSchemaVersion = 8; // 2.42：bar_stats 尾部增 AbsorptionLaunched/AbsorptionLaunchOfBar/ExhaustionSeqDirection/H4Direction/H1Rhythm/BreakoutDirection/ContinuationDirection 七列（表头迁移见 EnsureTzCsvHeaders）
+    private const int TzSchemaVersion = 9; // 2.77：bar_stats 尾部追加吸收过程/关键位三件套分层/假突破三特征 32 列（record-only；表头迁移见 EnsureTzCsvHeaders，旧行缺列读空）
     private const int TzMaxBackfillSessions = 10;
     private const int TzBackfillScanBarCap = 10000;
     private const int TzBackfillAtrSeedBars = 20;
@@ -977,7 +981,12 @@ public sealed partial class OpeningPullbackFailureStrategy
         "AskMultiple48,BidMultiple48,TotalMultiple48,DeltaMultiple48,Atr14,TzOrigin,TzBackfillFidelity," +
         "AbsorptionDirection,ExhaustionDirection,IntrabarPreAlertFired,IntrabarPeakPaceMultiple," +
         "AbsorptionLocationOk,AbsorptionExtremeDistanceAtr,ClimaxDirection,ClimaxExtremeDistanceAtr," +
-        "AbsorptionLaunched,AbsorptionLaunchOfBar,ExhaustionSeqDirection,H4Direction,H1Rhythm,BreakoutDirection,ContinuationDirection,AbsorptionLaunchStrength,AbsorptionLaunchGrade,RegimeState,FalseBreakoutDirection,FalseBreakoutType";
+        "AbsorptionLaunched,AbsorptionLaunchOfBar,ExhaustionSeqDirection,H4Direction,H1Rhythm,BreakoutDirection,ContinuationDirection,AbsorptionLaunchStrength,AbsorptionLaunchGrade,RegimeState,FalseBreakoutDirection,FalseBreakoutType," +
+        // 2.77 schema v9 尾部追加（record-only，顺序与 WriteTzBarStats 行尾一致）：
+        // 吸收过程 11 列 + 关键位三件套分层 14 列 + 假突破三特征 7 列。
+        "AbsorptionProcessOfBar,AbsorptionProcessLag,AbsorptionProcessDirection,AbsorptionAttackVolumeRatioToAbsorption,AbsorptionAttackVolumeRatioPrev,AbsorptionAttackMultiple12,AbsorptionReverseDelta,AbsorptionReverseDeltaRatio,AbsorptionReverseDeltaStreak,AbsorptionReverseDeltaCumRatio,AbsorptionReverseSideMultiple12," +
+        "ProfileBars,ProfilePocPrice,ProfileValueAreaHigh,ProfileValueAreaLow,ProfilePocDistanceAtr,ProfilePocLayer,ProfileValueAreaLayer,ProfileVahDistanceAtr,ProfileValDistanceAtr,LowVolumeGapPrice,LowVolumeGapDistanceAtr,LowVolumeGapVolumeShare,LowVolumeGapPocRatio,LowVolumeGapLayer," +
+        "FalseBreakoutFeatureOfBar,FalseBreakoutFeatureLag,FalseBreakoutDeltaReversal,FalseBreakoutReverseBubble,FalseBreakoutReverseSideMultiple12,FalseBreakoutControlFlip,FalseBreakoutFeatureCount";
 
     // 表头迁移：旧版本文件首行与当前表头不一致时只换首行（新列追加在尾部，
     // 旧行缺列读作空值；TzSessionDate 仍为第 5 列，purge 口径不变）。
@@ -1091,7 +1100,40 @@ public sealed partial class OpeningPullbackFailureStrategy
             stats.AbsorptionLaunchGrade,
             stats.RegimeState,
             stats.FalseBreakoutDirection,
-            stats.FalseBreakoutType);
+            stats.FalseBreakoutType,
+            // 2.77 schema v9 尾部追加，顺序与 TzBarStatsCsvHeader 尾部一致。
+            stats.AbsorptionProcessOfBar,
+            stats.AbsorptionProcessLag,
+            stats.AbsorptionProcessDirection,
+            stats.AbsorptionAttackVolumeRatioToAbsorption,
+            stats.AbsorptionAttackVolumeRatioPrev,
+            stats.AbsorptionAttackMultiple12,
+            stats.AbsorptionReverseDelta,
+            stats.AbsorptionReverseDeltaRatio,
+            stats.AbsorptionReverseDeltaStreak,
+            stats.AbsorptionReverseDeltaCumRatio,
+            stats.AbsorptionReverseSideMultiple12,
+            stats.ProfileBars,
+            stats.ProfilePocPrice,
+            stats.ProfileValueAreaHigh,
+            stats.ProfileValueAreaLow,
+            stats.ProfilePocDistanceAtr,
+            stats.ProfilePocLayer,
+            stats.ProfileValueAreaLayer,
+            stats.ProfileVahDistanceAtr,
+            stats.ProfileValDistanceAtr,
+            stats.LowVolumeGapPrice,
+            stats.LowVolumeGapDistanceAtr,
+            stats.LowVolumeGapVolumeShare,
+            stats.LowVolumeGapPocRatio,
+            stats.LowVolumeGapLayer,
+            stats.FalseBreakoutFeatureOfBar,
+            stats.FalseBreakoutFeatureLag,
+            stats.FalseBreakoutDeltaReversal,
+            stats.FalseBreakoutReverseBubble,
+            stats.FalseBreakoutReverseSideMultiple12,
+            stats.FalseBreakoutControlFlip,
+            stats.FalseBreakoutFeatureCount);
         AppendTzCsv(TzBarStatsCsvPath, TzBarStatsCsvHeader, row + Environment.NewLine);
 
         // 收盘确认标签登记绘图（回填与实时同路径；盘中预提示不进此表）。

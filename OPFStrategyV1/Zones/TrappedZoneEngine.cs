@@ -36,6 +36,12 @@ namespace OPFStrategyV1.Zones;
 // 动能突破/被套延续标签、区强度分三档。bar_stats schema v7 尾部追加七列。
 // 只记录、不干预交易。区判定与标签确认锁定 M5 bar 收盘，吸收预提示为唯一盘中量。
 // 本文件不引用任何 ATAS 类型，可独立编译测试。
+// 2.77 准确性第二批（record-only，bar_stats schema v9 尾部追加）：
+// ②吸收后 1–3 根过程（进攻量变化 + 反向 delta 连续值，记在后续 bar 行）；
+// ④②关键位三件套分层（session 成交量分布 POC / 价值区边缘 / 低量缺口，
+//   口径为暂定值待 Qian 定，见 Profile* 常数注释）；
+// ⑤假突破三特征计数（delta 反转 + 反向大气泡 + 攻守易手）。
+// 三组字段只落日志供离线分层，不进任何信号/阈值/显示判定。
 
 /// <summary>区作用方向。Candidate 阶段未定型为 Pending，成立时按离开侧定型。</summary>
 public enum TzKind
@@ -240,7 +246,68 @@ public sealed record TzBarStats(
     string AbsorptionLaunchGrade,
     string RegimeState,
     string FalseBreakoutDirection,
-    string FalseBreakoutType);
+    string FalseBreakoutType,
+    // 2.77 schema v9 尾部追加（准确性第二批，record-only，不改信号/阈值/显示）：
+    // ②吸收过程：记在过位置门吸收后同 session 第 1–3 根 bar 行（多根吸收重叠
+    // 取最近一根，AbsorptionProcessOfBar 回连吸收行）。进攻侧 = 吸收强侧
+    // （Buy 吸收看 Ask 进攻量 / Sell 吸收看 Bid 进攻量）；
+    // AttackVolumeRatioToAbsorption = 本根进攻量 / 吸收根进攻量，
+    // AttackVolumeRatioPrev = 本根进攻量 / 前一根进攻量（lag1 前根即吸收根）。
+    // 反向 delta 取朝反转方向为正（Buy 吸收记 -Delta / Sell 吸收记 +Delta）：
+    // ReverseDelta 本根值、ReverseDeltaRatio 本根反向 delta / 本根总量（带符号）、
+    // ReverseDeltaStreak 截至本根连续反向 delta 根数（本根不反向记 0）、
+    // ReverseDeltaCumRatio lag1..本根累计反向 delta / 累计总量。
+    // 无过程（非吸收后 1–3 根）OfBar=-1、Lag=0、Direction=空串、数值 0。
+    int AbsorptionProcessOfBar,
+    int AbsorptionProcessLag,
+    string AbsorptionProcessDirection,
+    decimal AbsorptionAttackVolumeRatioToAbsorption,
+    decimal AbsorptionAttackVolumeRatioPrev,
+    decimal AbsorptionAttackMultiple12,
+    decimal AbsorptionReverseDelta,
+    decimal AbsorptionReverseDeltaRatio,
+    int AbsorptionReverseDeltaStreak,
+    decimal AbsorptionReverseDeltaCumRatio,
+    decimal AbsorptionReverseSideMultiple12,
+    // ④②关键位三件套分层：同 session 此前已收盘 bar 的成交量分布
+    // （不含本根，bar 开始时已知、无前视；bin = 品种 BinSize，量含 Unknown）。
+    // ProfilePocPrice 分布 POC（最大量 bin 中心）；价值区为暂定口径
+    // （待 Qian 定）：自 POC bin 向相邻量大侧逐 bin 扩张至累计 ≥70% 分布量，
+    // VAH/VAL 取纳入 bin 外缘。PocLayer NearPoc（|距|≤0.25ATR 暂定）/
+    // AbovePoc/BelowPoc；ValueAreaLayer Above/Inside/BelowValueArea。
+    // 距离均为带符号 (Close-价位)/ATR。低量缺口 = 分布范围内量 ≤20% POC bin
+    // 量（暂定）的 bin（含零量 bin），取距 Close 最近者；
+    // LowVolumeGapLayer NearLowVolumeGap（≤0.25ATR）/Above/Below/None
+    // （有分布但无低量 bin）。无同 session 先前分布时 ProfileBars=0、
+    // 价位/距离 0、分层 Unknown。以上暂定参数只影响记录分层，待 Qian 定后校准。
+    int ProfileBars,
+    decimal ProfilePocPrice,
+    decimal ProfileValueAreaHigh,
+    decimal ProfileValueAreaLow,
+    decimal ProfilePocDistanceAtr,
+    string ProfilePocLayer,
+    string ProfileValueAreaLayer,
+    decimal ProfileVahDistanceAtr,
+    decimal ProfileValDistanceAtr,
+    decimal LowVolumeGapPrice,
+    decimal LowVolumeGapDistanceAtr,
+    decimal LowVolumeGapVolumeShare,
+    decimal LowVolumeGapPocRatio,
+    string LowVolumeGapLayer,
+    // ⑤假突破三特征：同 session 突破后 1–3 根内每根评估（多根突破取最近一根，
+    // FeatureOfBar 回连突破行；与既有 FalseBreakoutDirection/Type 判定互不影响）。
+    // DeltaReversal = delta 逆突破方向；ReverseBubble = 反向侧倍数 ≥1.5
+    // （暂定，原始倍数同记 ReverseSideMultiple12 供离线重设门槛）；
+    // ControlFlip 攻守易手代理 = 收盘收回突破根反向极值内侧
+    // （Up 突破 Close<突破根 Low / Down 突破 Close>突破根 High）。
+    // FeatureCount 0–3；无候选突破 OfBar=-1、Lag=0、Count=0。
+    int FalseBreakoutFeatureOfBar,
+    int FalseBreakoutFeatureLag,
+    bool FalseBreakoutDeltaReversal,
+    bool FalseBreakoutReverseBubble,
+    decimal FalseBreakoutReverseSideMultiple12,
+    bool FalseBreakoutControlFlip,
+    int FalseBreakoutFeatureCount);
 
 /// <summary>
 /// 吸收盘中预提示的当前评估结果（实时逐笔路径）。Active 为当前是否满足预提示条件
@@ -466,6 +533,13 @@ public sealed class TrappedZoneEngine
     private const decimal BreakoutTotalMultipleMin = 1.8m;        // 动能突破总量倍数 ≥1.8（老师爆量下限）
     private const decimal BreakoutBeyondBandAtrShare = 0.2m;      // 突破收盘越区 ≥0.2×ATR
     private const int ContinuationWindowBars = 12;                // 被套延续回踩窗 12 根
+    // ---- 2.77 record-only 暂定口径（只影响日志分层，待 Qian 定/样本校准） ----
+    private const int AbsorptionProcessWindowBars = 3;            // 吸收后过程记录 1–3 根
+    private const int FalseBreakoutFeatureWindowBars = 3;         // 假突破三特征评估窗：突破后 1–3 根
+    private const decimal FalseBreakoutReverseBubbleMultipleMin = 1.5m; // 反向大气泡：反向侧倍数暂定门槛
+    private const decimal ProfileValueAreaShare = 0.70m;          // 价值区累计量占比暂定 70%（待 Qian 定）
+    private const decimal LowVolumeGapPocRatioMax = 0.20m;       // 低量缺口：bin 量 ≤20% POC bin 量（暂定）
+    private const decimal KeyLevelNearAtrShare = 0.25m;          // 关键位「贴近」分层距离暂定 0.25×ATR
 
     private sealed class BarAccum
     {
@@ -498,6 +572,24 @@ public sealed class TrappedZoneEngine
     // 待延续突破（区已失效但回踩窗未关）。
     private readonly List<(int Bar, string Direction)> _pendingAbsorptions = new();
     private readonly HashSet<int> _launchedAbsorptionBars = new();
+    // 2.77 record-only 运行态：吸收过程跟踪（独立于启动待表，启动消费不截断
+    // 过程记录）+ 同 session 成交量分布（先前已收盘 bar 累计，关键位分层用）。
+    private sealed class AbsorptionProcessTracker
+    {
+        public int Bar;
+        public DateTime SessionDate;
+        public string Direction = string.Empty;
+        public decimal AttackVolumeAtAbsorption;
+        public decimal PrevAttackVolume;
+        public int ReverseDeltaStreak;
+        public decimal CumReverseDelta;
+        public decimal CumTotalVolume;
+    }
+    private readonly List<AbsorptionProcessTracker> _absorptionProcessTrackers = new();
+    private readonly Dictionary<decimal, decimal> _sessionProfileBins = new();
+    private DateTime? _sessionProfileDate;
+    private int _sessionProfileBars;
+    private decimal _sessionProfileTotalVolume;
     private readonly List<(decimal BandLow, decimal BandHigh, string Direction, int BreakoutBar)> _pendingBreakouts = new();
     private DateTime? _intrabarCacheBucket;
     private int _intrabarBaselineBars;
@@ -541,6 +633,11 @@ public sealed class TrappedZoneEngine
         _pendingAbsorptions.Clear();
         _launchedAbsorptionBars.Clear();
         _pendingBreakouts.Clear();
+        _absorptionProcessTrackers.Clear();
+        _sessionProfileBins.Clear();
+        _sessionProfileDate = null;
+        _sessionProfileBars = 0;
+        _sessionProfileTotalVolume = 0m;
     }
 
     /// <summary>已确认启动的吸收 bar 索引集合（集成层绘图 ▶/加深色用）。</summary>
@@ -724,6 +821,11 @@ public sealed class TrappedZoneEngine
         decimal delta = ask - bid;
         decimal poc = accum is null ? 0m : PocOf(accum, bar.Close);
 
+        // 2.77④② 关键位分层：先用同 session 先前已收盘 bar 的成交量分布
+        // 算本根分层（不含本根量，无前视），再把本根 bin 量并入分布供后续 bar。
+        var keyLevels = KeyLevelRecordOf(bar, sessionDate);
+        MergeSessionProfile(sessionDate, accum);
+
         // 清理已定型及更早的累积桶。
         foreach (DateTime stale in _accums.Keys.Where(k => k <= bucket).ToList())
             _accums.Remove(stale);
@@ -778,6 +880,24 @@ public sealed class TrappedZoneEngine
             : launchStrength >= 1.8m ? "Medium" : "Weak";
         string regime = RegimeStateOf(bar, sessionDate);
         var (falseBreakout, falseBreakoutType) = FalseBreakoutOf(bar, delta);
+        // 2.77②⑤ record-only：先算本根相对此前吸收/突破的过程与三特征，
+        // 再登记本根新吸收的过程跟踪（lag 自下一根起记 1）。
+        var absorptionProcess = AbsorptionProcessRecordOf(
+            bar, sessionDate, ask, bid, total, delta, askMultiple12, bidMultiple12);
+        if (absorption.Length > 0 && absorptionLocationOk)
+        {
+            decimal attackVolume = absorption == "Buy" ? ask : bid;
+            _absorptionProcessTrackers.Add(new AbsorptionProcessTracker
+            {
+                Bar = bar.Bar,
+                SessionDate = sessionDate,
+                Direction = absorption,
+                AttackVolumeAtAbsorption = attackVolume,
+                PrevAttackVolume = attackVolume,
+            });
+        }
+        var falseBreakoutFeatures = FalseBreakoutFeatureRecordOf(
+            bar, sessionDate, delta, askMultiple12, bidMultiple12);
 
         return new TzBarStats(
             bar.Bar, bar.Time, sessionDate, SessionPhaseOf(bar.Time),
@@ -815,7 +935,39 @@ public sealed class TrappedZoneEngine
             launchGrade,
             regime,
             falseBreakout,
-            falseBreakoutType);
+            falseBreakoutType,
+            absorptionProcess.OfBar,
+            absorptionProcess.Lag,
+            absorptionProcess.Direction,
+            absorptionProcess.AttackVolumeRatioToAbsorption,
+            absorptionProcess.AttackVolumeRatioPrev,
+            absorptionProcess.AttackMultiple12,
+            absorptionProcess.ReverseDelta,
+            absorptionProcess.ReverseDeltaRatio,
+            absorptionProcess.ReverseDeltaStreak,
+            absorptionProcess.ReverseDeltaCumRatio,
+            absorptionProcess.ReverseSideMultiple12,
+            keyLevels.ProfileBars,
+            keyLevels.PocPrice,
+            keyLevels.ValueAreaHigh,
+            keyLevels.ValueAreaLow,
+            keyLevels.PocDistanceAtr,
+            keyLevels.PocLayer,
+            keyLevels.ValueAreaLayer,
+            keyLevels.VahDistanceAtr,
+            keyLevels.ValDistanceAtr,
+            keyLevels.LowVolumeGapPrice,
+            keyLevels.LowVolumeGapDistanceAtr,
+            keyLevels.LowVolumeGapVolumeShare,
+            keyLevels.LowVolumeGapPocRatio,
+            keyLevels.LowVolumeGapLayer,
+            falseBreakoutFeatures.OfBar,
+            falseBreakoutFeatures.Lag,
+            falseBreakoutFeatures.DeltaReversal,
+            falseBreakoutFeatures.ReverseBubble,
+            falseBreakoutFeatures.ReverseSideMultiple12,
+            falseBreakoutFeatures.ControlFlip,
+            falseBreakoutFeatures.FeatureCount);
     }
 
     private string RegimeStateOf(TzBarInput bar, DateTime sessionDate)
@@ -837,6 +989,259 @@ public sealed class TrappedZoneEngine
                 return ("Down", b.TotalMultiple12 >= 2m ? "Distribution" : "SweepReturn");
         }
         return (string.Empty, string.Empty);
+    }
+
+    // ================= 2.77 record-only（schema v9） =================
+    // 以下三组只产出 bar_stats 记录字段，不被任何信号/阈值/显示路径读取。
+
+    private sealed record TzAbsorptionProcessRecord(
+        int OfBar, int Lag, string Direction,
+        decimal AttackVolumeRatioToAbsorption, decimal AttackVolumeRatioPrev,
+        decimal AttackMultiple12, decimal ReverseDelta, decimal ReverseDeltaRatio,
+        int ReverseDeltaStreak, decimal ReverseDeltaCumRatio,
+        decimal ReverseSideMultiple12)
+    {
+        public static readonly TzAbsorptionProcessRecord Empty =
+            new(-1, 0, string.Empty, 0m, 0m, 0m, 0m, 0m, 0, 0m, 0m);
+    }
+
+    /// <summary>
+    /// ②吸收后 1–3 根过程：更新全部同 session 跟踪器（连续/累计口径完整），
+    /// 记录字段取最近一根吸收的过程值。进攻侧为吸收强侧，反向 delta 朝
+    /// 反转方向为正。跨 session 不记（隔夜间隔过程无意义），跟踪器即清。
+    /// </summary>
+    private TzAbsorptionProcessRecord AbsorptionProcessRecordOf(
+        TzBarInput bar, DateTime sessionDate, decimal ask, decimal bid,
+        decimal total, decimal delta, decimal askMultiple12, decimal bidMultiple12)
+    {
+        _absorptionProcessTrackers.RemoveAll(t =>
+            t.SessionDate != sessionDate ||
+            bar.Bar - t.Bar < 1 ||
+            bar.Bar - t.Bar > AbsorptionProcessWindowBars);
+        if (_absorptionProcessTrackers.Count == 0)
+            return TzAbsorptionProcessRecord.Empty;
+
+        AbsorptionProcessTracker selected = _absorptionProcessTrackers[0];
+        foreach (AbsorptionProcessTracker tracker in _absorptionProcessTrackers)
+            if (tracker.Bar > selected.Bar)
+                selected = tracker;
+
+        TzAbsorptionProcessRecord result = TzAbsorptionProcessRecord.Empty;
+        foreach (AbsorptionProcessTracker tracker in _absorptionProcessTrackers)
+        {
+            bool buyAbsorption = tracker.Direction == "Buy";
+            decimal attackVolume = buyAbsorption ? ask : bid;
+            decimal reverseDelta = buyAbsorption ? -delta : delta;
+            decimal ratioPrev = tracker.PrevAttackVolume > 0m
+                ? attackVolume / tracker.PrevAttackVolume : 0m;
+            tracker.ReverseDeltaStreak = reverseDelta > 0m
+                ? tracker.ReverseDeltaStreak + 1 : 0;
+            tracker.CumReverseDelta += reverseDelta;
+            tracker.CumTotalVolume += total;
+            tracker.PrevAttackVolume = attackVolume;
+            if (!ReferenceEquals(tracker, selected))
+                continue;
+            result = new TzAbsorptionProcessRecord(
+                tracker.Bar,
+                bar.Bar - tracker.Bar,
+                tracker.Direction,
+                tracker.AttackVolumeAtAbsorption > 0m
+                    ? attackVolume / tracker.AttackVolumeAtAbsorption : 0m,
+                ratioPrev,
+                buyAbsorption ? askMultiple12 : bidMultiple12,
+                reverseDelta,
+                total > 0m ? reverseDelta / total : 0m,
+                tracker.ReverseDeltaStreak,
+                tracker.CumTotalVolume > 0m
+                    ? tracker.CumReverseDelta / tracker.CumTotalVolume : 0m,
+                buyAbsorption ? bidMultiple12 : askMultiple12);
+        }
+        return result;
+    }
+
+    private sealed record TzKeyLevelRecord(
+        int ProfileBars, decimal PocPrice, decimal ValueAreaHigh,
+        decimal ValueAreaLow, decimal PocDistanceAtr, string PocLayer,
+        string ValueAreaLayer, decimal VahDistanceAtr, decimal ValDistanceAtr,
+        decimal LowVolumeGapPrice, decimal LowVolumeGapDistanceAtr,
+        decimal LowVolumeGapVolumeShare, decimal LowVolumeGapPocRatio,
+        string LowVolumeGapLayer)
+    {
+        public static readonly TzKeyLevelRecord Unknown =
+            new(0, 0m, 0m, 0m, 0m, "Unknown", "Unknown", 0m, 0m,
+                0m, 0m, 0m, 0m, "Unknown");
+    }
+
+    // 本根 bin 量并入同 session 成交量分布（分层计算之后调用，本根不入自身分布）。
+    private void MergeSessionProfile(DateTime sessionDate, BarAccum? accum)
+    {
+        if (_sessionProfileDate != sessionDate)
+        {
+            _sessionProfileBins.Clear();
+            _sessionProfileDate = sessionDate;
+            _sessionProfileBars = 0;
+            _sessionProfileTotalVolume = 0m;
+        }
+        _sessionProfileBars++;
+        if (accum is null)
+            return;
+        foreach (var (binLow, volume) in accum.BinVolumes)
+        {
+            _sessionProfileBins.TryGetValue(binLow, out decimal existing);
+            _sessionProfileBins[binLow] = existing + volume;
+            _sessionProfileTotalVolume += volume;
+        }
+    }
+
+    /// <summary>
+    /// ④②关键位三件套分层（暂定口径待 Qian 定）：同 session 先前已收盘 bar
+    /// 成交量分布的 POC / 价值区边缘 / 低量缺口，及本根收盘相对三者的分层。
+    /// 价值区自 POC bin 向相邻量大侧逐 bin 扩张至累计 ≥70% 分布量
+    /// （单 bin 相邻比较，非 TPO 双行口径）；低量缺口为分布范围内量
+    /// ≤20% POC bin 量的最近 bin（含零量 bin）。
+    /// </summary>
+    private TzKeyLevelRecord KeyLevelRecordOf(TzBarInput bar, DateTime sessionDate)
+    {
+        if (_sessionProfileDate != sessionDate ||
+            _sessionProfileTotalVolume <= 0m || _sessionProfileBins.Count == 0)
+        {
+            return TzKeyLevelRecord.Unknown with
+            {
+                ProfileBars = _sessionProfileDate == sessionDate ? _sessionProfileBars : 0,
+            };
+        }
+
+        decimal binSize = _params.BinSize;
+        // POC bin：最大量，并列取价低者（确定性，不向本根收盘价偏置）。
+        var pocEntry = _sessionProfileBins
+            .OrderByDescending(kv => kv.Value)
+            .ThenBy(kv => kv.Key)
+            .First();
+        decimal pocBinLow = pocEntry.Key;
+        decimal pocBinVolume = pocEntry.Value;
+        decimal pocPrice = pocBinLow + binSize / 2m;
+        decimal minBinLow = _sessionProfileBins.Keys.Min();
+        decimal maxBinLow = _sessionProfileBins.Keys.Max();
+
+        // 价值区扩张（迭代上限防异常价位 bin 拉出超大范围时逐 bin 空转）。
+        decimal includedLow = pocBinLow;
+        decimal includedHigh = pocBinLow;
+        decimal includedVolume = pocBinVolume;
+        decimal targetVolume = ProfileValueAreaShare * _sessionProfileTotalVolume;
+        for (int step = 0; step < 20000 && includedVolume < targetVolume; step++)
+        {
+            bool canUp = includedHigh < maxBinLow;
+            bool canDown = includedLow > minBinLow;
+            if (!canUp && !canDown)
+                break;
+            decimal upVolume = canUp
+                ? _sessionProfileBins.GetValueOrDefault(includedHigh + binSize) : -1m;
+            decimal downVolume = canDown
+                ? _sessionProfileBins.GetValueOrDefault(includedLow - binSize) : -1m;
+            if (upVolume >= downVolume)
+            {
+                includedHigh += binSize;
+                includedVolume += upVolume;
+            }
+            else
+            {
+                includedLow -= binSize;
+                includedVolume += downVolume;
+            }
+        }
+        decimal valueAreaHigh = includedHigh + binSize;
+        decimal valueAreaLow = includedLow;
+
+        // 低量缺口：分布范围内最近的低量/零量 bin（范围异常大时不扫，记 None）。
+        decimal gapPrice = 0m;
+        decimal gapVolume = 0m;
+        bool gapFound = false;
+        decimal binCount = (maxBinLow - minBinLow) / binSize + 1m;
+        if (binCount <= 20000m)
+        {
+            decimal bestDistance = decimal.MaxValue;
+            for (decimal binLow = minBinLow; binLow <= maxBinLow; binLow += binSize)
+            {
+                decimal volume = _sessionProfileBins.GetValueOrDefault(binLow);
+                if (volume > LowVolumeGapPocRatioMax * pocBinVolume)
+                    continue;
+                decimal center = binLow + binSize / 2m;
+                decimal distance = Math.Abs(bar.Close - center);
+                if (distance < bestDistance)
+                {
+                    bestDistance = distance;
+                    gapPrice = center;
+                    gapVolume = volume;
+                    gapFound = true;
+                }
+            }
+        }
+
+        decimal DistanceAtr(decimal price) =>
+            bar.Atr14 > 0m ? (bar.Close - price) / bar.Atr14 : 0m;
+        bool Near(decimal price) =>
+            Math.Abs(bar.Close - price) <= KeyLevelNearAtrShare * bar.Atr14;
+
+        return new TzKeyLevelRecord(
+            _sessionProfileBars,
+            pocPrice,
+            valueAreaHigh,
+            valueAreaLow,
+            DistanceAtr(pocPrice),
+            Near(pocPrice) ? "NearPoc" : bar.Close > pocPrice ? "AbovePoc" : "BelowPoc",
+            bar.Close > valueAreaHigh ? "AboveValueArea"
+                : bar.Close < valueAreaLow ? "BelowValueArea" : "InsideValueArea",
+            DistanceAtr(valueAreaHigh),
+            DistanceAtr(valueAreaLow),
+            gapFound ? gapPrice : 0m,
+            gapFound ? DistanceAtr(gapPrice) : 0m,
+            gapFound ? gapVolume / _sessionProfileTotalVolume : 0m,
+            gapFound && pocBinVolume > 0m ? gapVolume / pocBinVolume : 0m,
+            !gapFound ? "None"
+                : Near(gapPrice) ? "NearLowVolumeGap"
+                : bar.Close > gapPrice ? "AboveLowVolumeGap" : "BelowLowVolumeGap");
+    }
+
+    private sealed record TzFalseBreakoutFeatureRecord(
+        int OfBar, int Lag, bool DeltaReversal, bool ReverseBubble,
+        decimal ReverseSideMultiple12, bool ControlFlip, int FeatureCount)
+    {
+        public static readonly TzFalseBreakoutFeatureRecord Empty =
+            new(-1, 0, false, false, 0m, false, 0);
+    }
+
+    /// <summary>
+    /// ⑤假突破三特征计数：同 session 最近突破后 1–3 根逐根评估
+    /// delta 反转 / 反向大气泡 / 攻守易手（收盘收回突破根反向极值内侧）。
+    /// 与既有 FalseBreakoutOf 判定独立，既有方向/类型字段口径不变。
+    /// </summary>
+    private TzFalseBreakoutFeatureRecord FalseBreakoutFeatureRecordOf(
+        TzBarInput bar, DateTime sessionDate, decimal delta,
+        decimal askMultiple12, decimal bidMultiple12)
+    {
+        for (int i = _barHistory.Count - 1; i >= 0; i--)
+        {
+            TzBarStats b = _barHistory[i];
+            int lag = bar.Bar - b.Bar;
+            if (lag > FalseBreakoutFeatureWindowBars)
+                break;
+            if (lag < 1 || b.SessionDate != sessionDate ||
+                b.BreakoutDirection.Length == 0)
+                continue;
+            bool upBreakout = b.BreakoutDirection == "Up";
+            bool deltaReversal = upBreakout ? delta < 0m : delta > 0m;
+            decimal reverseSideMultiple = upBreakout ? bidMultiple12 : askMultiple12;
+            bool reverseBubble =
+                reverseSideMultiple >= FalseBreakoutReverseBubbleMultipleMin;
+            bool controlFlip = upBreakout ? bar.Close < b.Low : bar.Close > b.High;
+            int featureCount = (deltaReversal ? 1 : 0) +
+                               (reverseBubble ? 1 : 0) +
+                               (controlFlip ? 1 : 0);
+            return new TzFalseBreakoutFeatureRecord(
+                b.Bar, lag, deltaReversal, reverseBubble,
+                reverseSideMultiple, controlFlip, featureCount);
+        }
+        return TzFalseBreakoutFeatureRecord.Empty;
     }
 
     /// <summary>

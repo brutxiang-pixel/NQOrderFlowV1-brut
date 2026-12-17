@@ -51,6 +51,12 @@ public sealed partial class OpeningPullbackFailureStrategy
     private Label? _mnqPanelPosition;
     private NumericUpDown? _mnqPanelLots;
     private NumericUpDown? _mnqPanelLimitPrice;
+    private NumericUpDown? _mnqPanelSlPointsInput;
+    private NumericUpDown? _mnqPanelTpPointsInput;
+    // 2.78 SL/TP 预设点数（面板输入，持久化；成交挂保护时读最新值，
+    // 限价挂单期间改预设、成交时按最新预设挂）
+    private double _mnqPresetSlPoints = 8d;
+    private double _mnqPresetTpPoints = 12d;
     private CheckBox? _mnqPanelLockPrice;
     private System.Windows.Forms.Timer? _mnqPanelTimer;
     private Security? _mnqSecurity;
@@ -271,7 +277,28 @@ public sealed partial class OpeningPullbackFailureStrategy
         {
             Directory.CreateDirectory(Path.GetDirectoryName(MnqPanelStatePath)!);
             File.WriteAllText(MnqPanelStatePath,
-                $"enabled={(enabled ? 1 : 0)}\nchart={Security?.Code}\n");
+                $"enabled={(enabled ? 1 : 0)}\nchart={Security?.Code}\n" +
+                $"sl={_mnqPresetSlPoints.ToString(CultureInfo.InvariantCulture)}\n" +
+                $"tp={_mnqPresetTpPoints.ToString(CultureInfo.InvariantCulture)}\n");
+        }
+        catch { }
+    }
+
+    private void MnqPanelLoadPresets()
+    {
+        try
+        {
+            if (!File.Exists(MnqPanelStatePath)) return;
+            foreach (var l in File.ReadAllLines(MnqPanelStatePath))
+            {
+                var t = l.Trim();
+                if (t.StartsWith("sl=", StringComparison.Ordinal)
+                    && double.TryParse(t.Substring(3), NumberStyles.Any, CultureInfo.InvariantCulture, out var sl) && sl > 0)
+                    _mnqPresetSlPoints = sl;
+                if (t.StartsWith("tp=", StringComparison.Ordinal)
+                    && double.TryParse(t.Substring(3), NumberStyles.Any, CultureInfo.InvariantCulture, out var tp) && tp > 0)
+                    _mnqPresetTpPoints = tp;
+            }
         }
         catch { }
     }
@@ -295,6 +322,7 @@ public sealed partial class OpeningPullbackFailureStrategy
 
     private void InitializeMnqPanel()
     {
+        MnqPanelLoadPresets();
         if (!EnableMnqManualPanel && MnqPanelStateEnabledForThisChart())
         {
             EnableMnqManualPanel = true;
@@ -372,7 +400,7 @@ public sealed partial class OpeningPullbackFailureStrategy
             Text = "MNQ 手动下单",
             TopMost = true,
             Width = 340,
-            Height = 382,
+            Height = 416,
             FormBorderStyle = FormBorderStyle.FixedToolWindow,
             StartPosition = FormStartPosition.Manual,
             Location = new System.Drawing.Point(80, 80),
@@ -389,7 +417,7 @@ public sealed partial class OpeningPullbackFailureStrategy
 
         _mnqPanelAccount = new Label { Left = 10, Top = 8, Width = 320, Height = 36, Font = new System.Drawing.Font("Microsoft YaHei", 10, System.Drawing.FontStyle.Bold) };
         _mnqPanelPosition = new Label { Left = 10, Top = 46, Width = 320, Height = 22 };
-        _mnqPanelStatus = new Label { Left = 10, Top = 314, Width = 320, Height = 44 };
+        _mnqPanelStatus = new Label { Left = 10, Top = 348, Width = 320, Height = 44 };
         form.Controls.Add(_mnqPanelAccount);
         form.Controls.Add(_mnqPanelPosition);
         form.Controls.Add(_mnqPanelStatus);
@@ -409,6 +437,38 @@ public sealed partial class OpeningPullbackFailureStrategy
         form.Controls.Add(_mnqPanelLimitPrice);
         form.Controls.Add(_mnqPanelLockPrice);
 
+        // 2.78 SL/TP 预设点数输入（默认 8/12，改动即持久化；成交时读最新）
+        var slLabel = new Label { Text = "SL点", Left = 10, Top = 106, Width = 40 };
+        _mnqPanelSlPointsInput = new NumericUpDown
+        {
+            Left = 52, Top = 104, Width = 56, DecimalPlaces = 2, Increment = 0.25m,
+            Minimum = 0.25m, Maximum = 500, Value = (decimal)_mnqPresetSlPoints,
+        };
+        var tpLabel = new Label { Text = "TP点", Left = 122, Top = 106, Width = 40 };
+        _mnqPanelTpPointsInput = new NumericUpDown
+        {
+            Left = 164, Top = 104, Width = 56, DecimalPlaces = 2, Increment = 0.25m,
+            Minimum = 0.25m, Maximum = 500, Value = (decimal)_mnqPresetTpPoints,
+        };
+        var presetHint = new Label { Text = "成交按此挂", Left = 228, Top = 106, Width = 96 };
+        _mnqPanelSlPointsInput.ValueChanged += (_, _) =>
+        {
+            _mnqPresetSlPoints = (double)_mnqPanelSlPointsInput.Value;
+            MnqPanelSaveState(true);
+            MnqPanelLog($"PRESET sl={_mnqPresetSlPoints} tp={_mnqPresetTpPoints}");
+        };
+        _mnqPanelTpPointsInput.ValueChanged += (_, _) =>
+        {
+            _mnqPresetTpPoints = (double)_mnqPanelTpPointsInput.Value;
+            MnqPanelSaveState(true);
+            MnqPanelLog($"PRESET sl={_mnqPresetSlPoints} tp={_mnqPresetTpPoints}");
+        };
+        form.Controls.Add(slLabel);
+        form.Controls.Add(_mnqPanelSlPointsInput);
+        form.Controls.Add(tpLabel);
+        form.Controls.Add(_mnqPanelTpPointsInput);
+        form.Controls.Add(presetHint);
+
         Button Btn(string text, int left, int top, System.Drawing.Color back, Action onClick)
         {
             var b = new Button
@@ -422,16 +482,16 @@ public sealed partial class OpeningPullbackFailureStrategy
             return b;
         }
 
-        Btn("市价买", 10, 108, System.Drawing.Color.DarkGreen, () => _ = MnqPanelSubmitAsync(true, null));
-        Btn("市价卖", 170, 108, System.Drawing.Color.DarkRed, () => _ = MnqPanelSubmitAsync(false, null));
-        Btn("限价买", 10, 156, System.Drawing.Color.SeaGreen, () => MnqPanelStartPendingLimit(true));
-        Btn("限价卖", 170, 156, System.Drawing.Color.IndianRed, () => MnqPanelStartPendingLimit(false));
-        _mnqConfirmButton = Btn("确认挂单", 10, 204, System.Drawing.Color.DarkOrange, () => _ = MnqPanelConfirmPendingLimitAsync());
-        _mnqCancelPendingButton = Btn("取消待挂", 170, 204, System.Drawing.Color.Gray, () => MnqPanelCancelPendingLimit());
+        Btn("市价买", 10, 142, System.Drawing.Color.DarkGreen, () => _ = MnqPanelSubmitAsync(true, null));
+        Btn("市价卖", 170, 142, System.Drawing.Color.DarkRed, () => _ = MnqPanelSubmitAsync(false, null));
+        Btn("限价买", 10, 190, System.Drawing.Color.SeaGreen, () => MnqPanelStartPendingLimit(true));
+        Btn("限价卖", 170, 190, System.Drawing.Color.IndianRed, () => MnqPanelStartPendingLimit(false));
+        _mnqConfirmButton = Btn("确认挂单", 10, 238, System.Drawing.Color.DarkOrange, () => _ = MnqPanelConfirmPendingLimitAsync());
+        _mnqCancelPendingButton = Btn("取消待挂", 170, 238, System.Drawing.Color.Gray, () => MnqPanelCancelPendingLimit());
         _mnqConfirmButton.Visible = false;
         _mnqCancelPendingButton.Visible = false;
-        Btn("撤单", 10, 252, System.Drawing.Color.DimGray, () => _ = MnqPanelCancelAsync());
-        Btn("平仓", 170, 252, System.Drawing.Color.DarkSlateBlue, () => _ = MnqPanelCloseAsync());
+        Btn("撤单", 10, 286, System.Drawing.Color.DimGray, () => _ = MnqPanelCancelAsync());
+        Btn("平仓", 170, 286, System.Drawing.Color.DarkSlateBlue, () => _ = MnqPanelCloseAsync());
 
         // 2.63 点击定价靠定时器全局鼠标轮询，不再用 MouseEnter 锁定。
         MnqPanelInstallMouseHook();
@@ -1025,8 +1085,8 @@ public sealed partial class OpeningPullbackFailureStrategy
             MnqPanelLog($"ADD_REDUCE_START pos={existingPos} buy={buy} lots={lots}");
         }
         var refPrice = limitPrice ?? MnqPanelCurrentPrice();
-        var stopPoints = MnqPanelStopPoints > 0 ? MnqPanelStopPoints : 8m;
-        var targetR = MnqPanelTargetR > 0 ? MnqPanelTargetR : 1.5m;
+        var stopPoints = (decimal)_mnqPresetSlPoints;
+        var targetPoints = (decimal)_mnqPresetTpPoints;
         lock (_mnqPanelLock)
         {
             _mnqPanelEntryOrder = order;
@@ -1045,7 +1105,7 @@ public sealed partial class OpeningPullbackFailureStrategy
             if (!isAddOrReduce && _mnqWorkingLimits.Count == 0)
             {
                 _mnqLocalSlPrice = refPrice > 0m ? refPrice - dir * stopPoints : 0m;
-                _mnqLocalTpPrice = refPrice > 0m ? refPrice + dir * stopPoints * targetR : 0m;
+                _mnqLocalTpPrice = refPrice > 0m ? refPrice + dir * targetPoints : 0m;
             }
             if (limitPrice is decimal lp) _mnqWorkingLimits.Add((buy, lots, lp, false));
             _mnqLocalWorkingLimit = _mnqWorkingLimits.Count > 0;
@@ -1230,11 +1290,11 @@ public sealed partial class OpeningPullbackFailureStrategy
             if (actualPos != 0m)
                 lock (_mnqPanelLock) { _mnqPanelEntryDirection = dir; _mnqPanelEntryFilledQty = qty; _mnqPanelEntryAvgPrice = entry; }
             if (qty <= 0 || entry <= 0 || dir == 0 || _mnqSecurity is null) return;
-            var stopPoints = MnqPanelStopPoints > 0 ? MnqPanelStopPoints : 8m;
-            var targetR = MnqPanelTargetR > 0 ? MnqPanelTargetR : 1.5m;
-            // 2.62 以本地入场均价重算并回存本地 SL/TP（绘图用）
+            // 2.78 读最新预设（限价挂单期间改预设，成交时按最新挂）
+            var stopPoints = (decimal)_mnqPresetSlPoints;
+            var targetPoints = (decimal)_mnqPresetTpPoints;
             var stop = slOverride ?? entry - dir * stopPoints;
-            var target = tpOverride ?? entry + dir * stopPoints * targetR;
+            var target = tpOverride ?? entry + dir * targetPoints;
             lock (_mnqPanelLock)
             {
                 _mnqLocalSlPrice = stop;
@@ -1266,7 +1326,7 @@ public sealed partial class OpeningPullbackFailureStrategy
             await OpenOrderAsync(sl);
             await OpenOrderAsync(tp);
             MnqPanelSetStatus($"成交 @ {entry:0.00}，SL {stop:0.00} / TP {target:0.00} 已挂");
-            MnqPanelLog($"PROTECTION entry={entry} qty={qty} sl={stop} tp={target} oco={oco}");
+            MnqPanelLog($"PROTECTION entry={entry} qty={qty} sl={stop} tp={target} presetSl={_mnqPresetSlPoints} presetTp={_mnqPresetTpPoints} oco={oco}");
         }
         catch (Exception ex)
         {
