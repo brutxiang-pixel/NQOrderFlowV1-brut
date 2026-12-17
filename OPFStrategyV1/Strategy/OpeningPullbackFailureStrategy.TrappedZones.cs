@@ -499,8 +499,12 @@ public sealed partial class OpeningPullbackFailureStrategy
                     // 2.47 结构线分层（Qian 确认）：三星=共振或突出≥2ATR
                     // 粗亮、二星=session 极值或突出 1.5–2ATR 中档、一星=
                     // 突出 1.0–1.5ATR 淡细；右缘带星标。2.42 模式不变。
+                    bool profileOverlap = level.Source is not ("POC" or "VAH" or "VAL") &&
+                        _tzLastAtr14 > 0m && structuralLevels.Any(o =>
+                            o.Source is "POC" or "VAH" or "VAL" &&
+                            Math.Abs(o.Price - level.Price) <= 0.25m * _tzLastAtr14);
                     var levelTier = TzShowOnlyImportant
-                        ? TzZoneDisplayFilter.StructuralTier(level, resonantLevel, _tzLastAtr14)
+                        ? TzZoneDisplayFilter.StructuralTier(level, resonantLevel, _tzLastAtr14, profileOverlap)
                         : 0;
                     drawnLevels.Add((level, resonantLevel, levelTier, lx1, ly));
                     drawnPrices.Add(level.Price);
@@ -566,7 +570,7 @@ public sealed partial class OpeningPullbackFailureStrategy
                         // 16pt 粗体、全 alpha、深色半透明底框，按实测
                         // 文字宽内缩，完整落在可见区内。发财线同处理。
                         var stars = TzZoneStrength.Stars(levelTier);
-                        var labelText = isFortune ? $"发财线{stars}" : stars;
+                        var labelText = isFortune ? $"发财线{stars}" : $"{level.Source}{stars}";
                         var labelColor = isFortune
                             ? Color.FromArgb(255, 190, 110, 255)
                             : level.IsHigh
@@ -1517,9 +1521,11 @@ public sealed partial class OpeningPullbackFailureStrategy
             bool HasExhaustion(TzBarLabel l) =>
                 l.Exhaustion is "Both" || l.Exhaustion == (isTop ? "Top" : "Bottom") ||
                 l.ExhaustionSeq == (isTop ? "Top" : "Bottom");
+            // 2.79分层: 总倍数≥2不再单独升星(离线win50%<1.5-2的63%);
+            // 强吸收=Transition+贴极值。Launch启动/GC/美盘前吸收升权(见下)。
             bool IsStrongAbsorption(TzBarLabel l) => HasAbsorption(l) &&
                 l.RegimeState == "Transition" && l.ExtremeDistanceAtr >= 0m &&
-                l.ExtremeDistanceAtr <= 0.5m && l.TotalMultiple12 >= 2m;
+                l.ExtremeDistanceAtr <= 0.5m;
 
             var window = labels.Where(l => Math.Abs(l.Bar - anchor.Bar) <= 3).ToList();
             var hasAbsorption = window.Any(HasAbsorption);
@@ -1543,8 +1549,17 @@ public sealed partial class OpeningPullbackFailureStrategy
                 grade = 2;
             else
                 grade = 1;
-            // 美盘吸收无共振降一级（样本美盘吸收 win 25%）。
-            if (anchor.Phase == "美盘" && HasAbsorption(anchor) && !hasClimax && !hasExhaustion)
+            // 2.79吸收分层: 已启动吸收(Launch新门离线win79%)单出升★★,
+            // 与高潮/衰竭共振升★★★; GC吸收(win76%)/美盘前吸收(win88%)单出升★★。
+            bool launchedAbsorption = window.Any(l => HasAbsorption(l) && l.AbsorptionLaunched);
+            if (launchedAbsorption)
+                grade = Math.Max(grade, (hasClimax || hasExhaustion) ? 3 : 2);
+            else if (HasAbsorption(anchor) && !hasClimax && !hasExhaustion &&
+                     (TzInstrumentParams.ParseRoot(_tzSymbol) == "GC" || anchor.Phase == "美盘前"))
+                grade = Math.Max(grade, 2);
+            // 美盘吸收无共振且未启动降一级（美盘吸收 win45%, 需共振才标强）。
+            if (anchor.Phase == "美盘" && HasAbsorption(anchor) && !hasClimax && !hasExhaustion &&
+                !launchedAbsorption)
                 grade = Math.Max(1, grade - 1);
             // 2.76①：★★★ 再叠强吸收（Transition+距极值≤0.5ATR+总倍数≥2）= 最高层。
             if (grade == 3 && strongAbsorption)

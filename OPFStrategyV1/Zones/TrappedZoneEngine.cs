@@ -521,13 +521,16 @@ public sealed class TrappedZoneEngine
     private const decimal ExhaustionFloorShare = 0.25m;          // 总量 ≥ 0.25×噪声地板，防死盘噪声（2.36 随地板改小）
     private const decimal IntrabarMinElapsedShare = 0.5m;         // 盘中预提示：bar 进度 ≥50% 才评估
     // ---- 2.36 校准常数（Qian 确认 A/C） ----
-    private const decimal RelativeVolumeFloorShare = 0.7m;        // 候选总量 ≥ 0.7×前 12 根总量中位数
+    private const decimal RelativeVolumeFloorShare = 0.7m;
+    private const decimal ZoneCandidateTotalMultipleMin = 2.2m; // 2.79 Qian确认全session8-15: tot≥2.2
+    private const int ZoneCandidateSameBandCooldownBars = 12;    // 2.79 同价带12根冷却        // 候选总量 ≥ 0.7×前 12 根总量中位数
     private const decimal AbsorptionLocationAtrShare = 1.5m;      // 吸收标签位置门：距 session 极值 ≤1.5×ATR
     private const decimal AbsorptionZoneToleranceAtrShare = 0.25m; // 区带相交容差：带外扩 0.25×ATR
     // ---- 2.42 LVP 提案常数（Qian 确认） ----
     private const int SwingConfirmBars = 6;                       // 结构位 swing 左右各 6 根确认
     private const int AbsorptionLaunchWindowBars = 3;             // 吸收后 1–3 根内反向启动
-    private const decimal AbsorptionLaunchDeltaRatio = 0.25m;     // 启动反向 delta 比率 ≥25%
+    // 2.79 Launch校准(Qian确认): 反向倍数≥1.3且revRatio>0(净反向delta为正),
+    // 离线触发46% win79% vs 旧25%门触发10%; ratio不再设下限。
     private const decimal AbsorptionLaunchSideMultiple = 1.3m;    // 启动反向侧倍数 ≥1.3
     private const decimal ExhaustionSeqDisplacementAtrShare = 0.5m; // 衰竭序列 3 根净位移 ≤0.5×ATR
     private const decimal BreakoutTotalMultipleMin = 1.8m;        // 动能突破总量倍数 ≥1.8（老师爆量下限）
@@ -1544,10 +1547,8 @@ public sealed class TrappedZoneEngine
             if (gap < 1 || gap > AbsorptionLaunchWindowBars)
                 continue;
             bool launched = direction == "Buy"
-                ? delta < 0m && deltaRatio >= AbsorptionLaunchDeltaRatio &&
-                  bidMultiple12 >= AbsorptionLaunchSideMultiple
-                : delta > 0m && deltaRatio >= AbsorptionLaunchDeltaRatio &&
-                  askMultiple12 >= AbsorptionLaunchSideMultiple;
+                ? delta < 0m && bidMultiple12 >= AbsorptionLaunchSideMultiple
+                : delta > 0m && askMultiple12 >= AbsorptionLaunchSideMultiple;
             if (!launched)
                 continue;
             _pendingAbsorptions.RemoveAt(i);
@@ -1717,7 +1718,7 @@ public sealed class TrappedZoneEngine
                         rightLow = Math.Min(rightLow, bars[i + k].Low);
                     }
                     levels.Add(new TzStructuralLevel(bars[i].High, true, bars[i].Bar, bars[i].SessionDate, false,
-                        bars[i].High - Math.Max(leftLow, rightLow)));
+                        bars[i].High - Math.Max(leftLow, rightLow), "M5高", 1));
                 }
                 if (isSwingLow)
                 {
@@ -1728,17 +1729,77 @@ public sealed class TrappedZoneEngine
                         rightHigh = Math.Max(rightHigh, bars[i + k].High);
                     }
                     levels.Add(new TzStructuralLevel(bars[i].Low, false, bars[i].Bar, bars[i].SessionDate, false,
-                        Math.Min(leftHigh, rightHigh) - bars[i].Low));
+                        Math.Min(leftHigh, rightHigh) - bars[i].Low, "M5低", 1));
                 }
             }
-            foreach (var session in bars.GroupBy(b => b.SessionDate))
+            // 2.79 关键位(Qian确认): 前高前低含昨/前天, 按session新旧标注来源。
+            var sessions = bars.GroupBy(b => b.SessionDate).OrderBy(g => g.Key).ToList();
+            for (int si = 0; si < sessions.Count; si++)
             {
+                var session = sessions[si];
+                int age = sessions.Count - 1 - si;
+                string tag = age switch { 0 => "今日", 1 => "昨", 2 => "前天", _ => "session" };
                 var highBar = session.OrderByDescending(b => b.High).First();
                 var lowBar = session.OrderBy(b => b.Low).First();
-                levels.Add(new TzStructuralLevel(highBar.High, true, highBar.Bar, session.Key, true));
-                levels.Add(new TzStructuralLevel(lowBar.Low, false, lowBar.Bar, session.Key, true));
+                levels.Add(new TzStructuralLevel(highBar.High, true, highBar.Bar, session.Key, true,
+                    0m, tag + "高", age <= 2 ? 3 : 2));
+                levels.Add(new TzStructuralLevel(lowBar.Low, false, lowBar.Bar, session.Key, true,
+                    0m, tag + "低", age <= 2 ? 3 : 2));
+            }
+            // 2.79 H1/H4周期swing: M5聚合12/48根成桶, 桶swing左右各2桶确认。
+            AddCycleSwings(levels, bars, 12, "H1", 2);
+            AddCycleSwings(levels, bars, 48, "H4", 3);
+            // 2.79 POC/价值区边缘关键位(本session分布, 取最近bar记录)。
+            var last = bars.LastOrDefault();
+            if (last is not null && last.ProfilePocPrice > 0m)
+            {
+                levels.Add(new TzStructuralLevel(last.ProfilePocPrice, last.ProfilePocPrice >= last.Close,
+                    last.Bar, last.SessionDate, false, 0m, "POC", 3));
+                if (last.ProfileValueAreaHigh > 0m)
+                    levels.Add(new TzStructuralLevel(last.ProfileValueAreaHigh, true,
+                        last.Bar, last.SessionDate, false, 0m, "VAH", 2));
+                if (last.ProfileValueAreaLow > 0m)
+                    levels.Add(new TzStructuralLevel(last.ProfileValueAreaLow, false,
+                        last.Bar, last.SessionDate, false, 0m, "VAL", 2));
             }
             return levels;
+        }
+    }
+
+    private static void AddCycleSwings(
+        List<TzStructuralLevel> levels, List<TzBarStats> bars,
+        int bucketBars, string source, int cycleWeight)
+    {
+        var buckets = new List<(decimal High, decimal Low, int HighBar, int LowBar, DateTime Session)>();
+        for (int i = 0; i + bucketBars <= bars.Count; i += bucketBars)
+        {
+            var slice = bars.Skip(i).Take(bucketBars).ToList();
+            var hb = slice.OrderByDescending(b => b.High).First();
+            var lb = slice.OrderBy(b => b.Low).First();
+            buckets.Add((hb.High, lb.Low, hb.Bar, lb.Bar, hb.SessionDate));
+        }
+        for (int i = 2; i + 2 < buckets.Count; i++)
+        {
+            bool hi = true, lo = true;
+            for (int k = 1; k <= 2; k++)
+            {
+                if (buckets[i].High < buckets[i - k].High || buckets[i].High <= buckets[i + k].High) hi = false;
+                if (buckets[i].Low > buckets[i - k].Low || buckets[i].Low >= buckets[i + k].Low) lo = false;
+            }
+            if (hi)
+                levels.Add(new TzStructuralLevel(buckets[i].High, true, buckets[i].HighBar,
+                    buckets[i].Session, false,
+                    buckets[i].High - Math.Max(
+                        Math.Min(buckets[i - 1].Low, buckets[i - 2].Low),
+                        Math.Min(buckets[i + 1].Low, buckets[i + 2].Low)),
+                    source + "高", cycleWeight));
+            if (lo)
+                levels.Add(new TzStructuralLevel(buckets[i].Low, false, buckets[i].LowBar,
+                    buckets[i].Session, false,
+                    Math.Min(
+                        Math.Max(buckets[i - 1].High, buckets[i - 2].High),
+                        Math.Max(buckets[i + 1].High, buckets[i + 2].High)) - buckets[i].Low,
+                    source + "低", cycleWeight));
         }
     }
 
@@ -1900,7 +1961,7 @@ public sealed class TrappedZoneEngine
         // 2.36 量能地板：相对地板（总量 ≥0.7×前 12 根总量中位数，即
         // TotalMultiple12 ≥0.7；中位数为 0 时倍数记 0，自然拒绝）+ 小绝对
         // 噪声地板。旧绝对地板（ES1500/NQ400…）对亚欧盘与远月回填量级过高。
-        if (stats.TotalMultiple12 < RelativeVolumeFloorShare ||
+        if (stats.TotalMultiple12 < ZoneCandidateTotalMultipleMin ||
             stats.TotalVolume < _params.NoiseVolumeFloor ||
             stats.PocPrice <= 0m)
             return;
@@ -1937,6 +1998,15 @@ public sealed class TrappedZoneEngine
         decimal width = BandWidthFor(bar.Atr14);
         decimal low = RoundToTick(stats.PocPrice - width / 2m);
         decimal high = low + width;
+
+        // 2.79 同价带冷却: 12根内已登记真实区带重叠或POC差≤0.5ATR不重复登记。
+        bool sameBandCooling = _zones.Any(z =>
+            !z.TzIsControl && bar.Bar - z.TzFormationBar <= ZoneCandidateSameBandCooldownBars &&
+            bar.Bar >= z.TzFormationBar &&
+            (OverlapRatio(low, high, z.TzBandLow, z.TzBandHigh) > 0m ||
+             (bar.Atr14 > 0m && Math.Abs(stats.PocPrice - z.TzPocPrice) <= 0.5m * bar.Atr14)));
+        if (sameBandCooling)
+            return;
 
         int activeCandidates = _zones.Count(z =>
             z.TzState == TzState.Candidate && !z.TzIsControl && z.TzSessionDate == sessionDate);
@@ -2317,7 +2387,7 @@ public static class TzZoneAggregation
 /// </summary>
 public sealed record TzStructuralLevel(
     decimal Price, bool IsHigh, int Bar, DateTime SessionDate, bool IsSessionExtreme,
-    decimal ProminencePoints = 0m);
+    decimal ProminencePoints = 0m, string Source = "", int CycleWeight = 1);
 
 /// <summary>
 /// 区强度分（2.42 提案 7）：强度 = 强侧量倍数 × (1 + 共振 0.5)
@@ -2426,10 +2496,11 @@ public static class TzZoneDisplayFilter
         decimal atr14, int perSide = StructuralLevelsPerSide)
     {
         bool Eligible(TzStructuralLevel l) =>
-            l.IsSessionExtreme ||
-            (atr14 > 0m && l.ProminencePoints >= StructuralProminenceAtrShare * atr14);
+            l.IsSessionExtreme || l.Source is "POC" or "VAH" or "VAL" ||
+            (atr14 > 0m && l.ProminencePoints >=
+                (l.CycleWeight >= 2 ? 0.5m : StructuralProminenceAtrShare) * atr14);
         decimal Strength(TzStructuralLevel l) =>
-            l.IsSessionExtreme ? decimal.MaxValue : l.ProminencePoints;
+            (l.IsSessionExtreme ? 1_000_000m : 0m) + l.CycleWeight * 1000m + l.ProminencePoints;
 
         var selected = new List<TzStructuralLevel>();
         foreach (bool above in new[] { true, false })
@@ -2473,13 +2544,16 @@ public static class TzZoneDisplayFilter
     public const decimal StructuralTier2ProminenceAtrShare = 1.5m;
 
     public static int StructuralTier(
-        TzStructuralLevel level, bool resonant, decimal atr14)
+        TzStructuralLevel level, bool resonant, decimal atr14,
+        bool profileOverlap = false)
     {
-        if (resonant ||
+        // 2.79: 重叠升星——结构位与POC/价值区边缘重叠、或与显著区共振、
+        // 或H4/昨前天极值 = 三星; H1/session极值/POC = 二星起。
+        if (resonant || profileOverlap || level.CycleWeight >= 3 ||
             (atr14 > 0m && level.ProminencePoints >=
                 StructuralTier3ProminenceAtrShare * atr14))
             return 3;
-        if (level.IsSessionExtreme ||
+        if (level.IsSessionExtreme || level.CycleWeight >= 2 ||
             (atr14 > 0m && level.ProminencePoints >=
                 StructuralTier2ProminenceAtrShare * atr14))
             return 2;
@@ -2499,6 +2573,9 @@ public static class TzZoneDisplayFilter
 /// </summary>
 public static class TzFortuneLine
 {
+    // 2.79 Qian定版: 发财线=当天离现价最近的共振关键位(紫线一条);
+    // 候选池含昨/前天/H1/H4/POC等关键位, 共振优先, 其次周期权重, 再取最近;
+    // 无共振时取最近高权重关键位兜底。
     public static (TzStructuralLevel Level, bool Resonant)? SelectSessionFortune(
         IReadOnlyList<(TzStructuralLevel Level, bool Resonant)> candidates,
         DateTime currentSession, decimal currentPrice)
@@ -2506,15 +2583,11 @@ public static class TzFortuneLine
         (TzStructuralLevel Level, bool Resonant)? best = null;
         foreach (var c in candidates)
         {
-            if (c.Level.SessionDate.Date != currentSession.Date)
-                continue;
             if (best is null ||
                 (c.Resonant && !best.Value.Resonant) ||
                 (c.Resonant == best.Value.Resonant &&
-                 (c.Level.ProminencePoints > best.Value.Level.ProminencePoints ||
-                  (c.Level.ProminencePoints == best.Value.Level.ProminencePoints &&
-                   Math.Abs(c.Level.Price - currentPrice) <
-                   Math.Abs(best.Value.Level.Price - currentPrice)))))
+                 Math.Abs(c.Level.Price - currentPrice) <
+                 Math.Abs(best.Value.Level.Price - currentPrice)))
                 best = c;
         }
         return best;
