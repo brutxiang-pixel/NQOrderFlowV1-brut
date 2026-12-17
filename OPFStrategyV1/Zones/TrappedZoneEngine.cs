@@ -522,7 +522,7 @@ public sealed class TrappedZoneEngine
     private const decimal IntrabarMinElapsedShare = 0.5m;         // 盘中预提示：bar 进度 ≥50% 才评估
     // ---- 2.36 校准常数（Qian 确认 A/C） ----
     private const decimal RelativeVolumeFloorShare = 0.7m;
-    private const decimal ZoneCandidateTotalMultipleMin = 2.2m; // 2.79 Qian确认全session8-15: tot≥2.2
+    private const decimal ZoneCandidateTotalMultipleMin = 1.9m; // 2.80 Qian确认回调: tot≥1.9(2.79的2.2区太少)
     private const int ZoneCandidateSameBandCooldownBars = 12;    // 2.79 同价带12根冷却        // 候选总量 ≥ 0.7×前 12 根总量中位数
     private const decimal AbsorptionLocationAtrShare = 1.5m;      // 吸收标签位置门：距 session 极值 ≤1.5×ATR
     private const decimal AbsorptionZoneToleranceAtrShare = 0.25m; // 区带相交容差：带外扩 0.25×ATR

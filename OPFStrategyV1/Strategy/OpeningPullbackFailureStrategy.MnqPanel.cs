@@ -66,6 +66,8 @@ public sealed partial class OpeningPullbackFailureStrategy
     private Order? _mnqPanelEntryOrder;
     private Order? _mnqPanelSlOrder;
     private Order? _mnqPanelTpOrder;
+    // 2.89 保护单操作串行门:拖动改价并发交错曾致重复SELL LMT/STP
+    private readonly SemaphoreSlim _mnqProtectionGate = new(1,1);
     private decimal _mnqPanelEntryFilledQty;
     private decimal _mnqPanelEntryAvgPrice;
     private int _mnqPanelEntryDirection; // +1 long, -1 short
@@ -120,11 +122,34 @@ public sealed partial class OpeningPullbackFailureStrategy
     // 按下状态，按下后稍移动采样时鼠标已离线、判定丢失，Qian 反馈很难拖）。
     private IntPtr _mnqMouseHook;
     private MnqLowLevelMouseProc? _mnqMouseHookProc;
+    private System.Threading.Timer? _mnqCursorTimer; // 2.90 手型光标高频覆盖
     private int _mnqDragStartY;
     private decimal _mnqDragStartPrice;
     private decimal _mnqDragPricePerPixel;
     // 2.69 多单挂单线逐条跟踪（取消单入场单限制）
     private readonly List<(bool Buy, int Lots, decimal Price, bool IsStop)> _mnqWorkingLimits = new();
+    // 2.81 每笔限价挂单各自计划SL/TP（旧单组状态只首单写入，第二笔无计划线）
+    private sealed class MnqWorkingPlan { public bool Buy; public int Lots; public decimal Price; public decimal Sl; public decimal Tp; }
+    private readonly List<MnqWorkingPlan> _mnqWorkingPlans = new();
+    // 2.82 X按钮+从单子线拖出SL/TP：缓存鼠标图表坐标/绘图右界供钩子命中X区
+    private volatile int _mnqCachedMouseX = -1;
+    private volatile int _mnqCachedMouseY = -1;
+    private volatile int _mnqCachedPlotRight;
+    private volatile int _mnqCachedPlotLeft;
+    private bool _mnqSlCancelled;
+    private bool _mnqTpCancelled;
+    // 拖出创建: 0 none, 1 挂单计划, 2 持仓保护
+    private int _mnqCreateDragKind;
+    private MnqWorkingPlan? _mnqCreateDragPlan;
+    private decimal _mnqCreateDragEntry;
+    private int _mnqCreateDragDir;
+    private decimal _mnqCreateDragOrigSl;
+    private decimal _mnqCreateDragOrigTp;
+    private int _mnqCreateDragSide; // 2.84 拖出方向锁定 0未定 1 SL 2 TP
+    // 2.84 X/按钮命中矩形(绘图时登记,贴价格轴左侧;钩子按矩形命中)
+    private sealed class MnqHitRect { public string Kind=""; public decimal Price; public int X,Y,W,H; public bool Buy; public int Lots; public bool IsStop; public MnqWorkingPlan? Plan; }
+    private readonly List<MnqHitRect> _mnqHitRects = new();
+    private int _mnqCreateDragLastY;
     // 2.71 挂单以 Connector 实际未成交订单为准轮询同步（本地跟踪会脱节：
     // 平仓清本地状态后残留入场挂单在 NQ 图看不到、撤单 count=0，Qian 截图实证）
     private List<Order> _mnqActualWorkingOrders = new();
@@ -142,6 +167,48 @@ public sealed partial class OpeningPullbackFailureStrategy
     private static extern bool UnhookWindowsHookEx(IntPtr hhk);
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr LoadCursor(IntPtr hInstance, int lpCursorName);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr SetCursor(IntPtr hCursor);
+    // 2.91 WM_SETCURSOR子类化:ATAS(WPF)在WM_SETCURSOR重置十字,定时器SetCursor被覆盖
+    private delegate IntPtr MnqWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint="SetWindowLongPtrW", SetLastError=true)] private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr CallWindowProc(IntPtr lpPrevWndFunc, IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(System.Drawing.Point pt);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    private MnqWndProc? _mnqWndProc;
+    private readonly Dictionary<IntPtr,IntPtr> _mnqOrigWndProcs = new();
+    private DateTime _mnqLastCursorLog = DateTime.MinValue;
+    private bool MnqCursorOverHit()
+    {
+        if (_mnqPanelDisposing || _mnqCachedOverPanel || !_mnqCachedMouseInChart) return false;
+        bool over; lock (_mnqPanelLock) over = _mnqHitRects.Any(h => _mnqCachedMouseX >= h.X-4 && _mnqCachedMouseX <= h.X+h.W+4 && _mnqCachedMouseY >= h.Y-4 && _mnqCachedMouseY <= h.Y+h.H+4);
+        return over || _mnqDragHover != 0 || _mnqDragTarget != 0 || _mnqCreateDragKind != 0;
+    }
+    private IntPtr MnqPanelWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        IntPtr orig; lock (_mnqPanelLock) _mnqOrigWndProcs.TryGetValue(hWnd, out orig);
+        if ((msg == 0x0020 || msg == 0x0200) && MnqCursorOverHit())
+        {
+            SetCursor(LoadCursor(IntPtr.Zero, 32649));
+            if ((DateTime.UtcNow-_mnqLastCursorLog).TotalSeconds>=5){_mnqLastCursorLog=DateTime.UtcNow;MnqPanelLog($"CURSOR_HAND msg=0x{msg:X} hwnd={hWnd} mouse={_mnqCachedMouseX},{_mnqCachedMouseY}");}
+            if (msg == 0x0020) return (IntPtr)1;
+        }
+        return orig != IntPtr.Zero ? CallWindowProc(orig, hWnd, msg, wParam, lParam) : IntPtr.Zero;
+    }
+    private void MnqSubclassWindowUnderCursor()
+    {
+        try {
+            var hwnd = WindowFromPoint(Cursor.Position);
+            if (hwnd == IntPtr.Zero) return;
+            GetWindowThreadProcessId(hwnd, out var pid);
+            if (pid != (uint)Environment.ProcessId) return;
+            lock (_mnqPanelLock) { if (_mnqOrigWndProcs.ContainsKey(hwnd)) return; }
+            _mnqWndProc ??= MnqPanelWndProc;
+            var ptr = System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(_mnqWndProc);
+            var orig = SetWindowLongPtr(hwnd, -4, ptr);
+            if (orig != IntPtr.Zero) { lock (_mnqPanelLock) _mnqOrigWndProcs[hwnd]=orig; MnqPanelLog($"CURSOR_SUBCLASS hwnd={hwnd}"); }
+        } catch { }
+    }
     [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto)]
     private static extern IntPtr GetModuleHandle(string? lpModuleName);
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
@@ -643,6 +710,14 @@ public sealed partial class OpeningPullbackFailureStrategy
             _mnqMouseHookProc = MnqPanelMouseHookCallback;
             _mnqMouseHook = SetWindowsHookEx(14, _mnqMouseHookProc, GetModuleHandle(null), 0);
             MnqPanelLog($"MOUSE_HOOK installed={_mnqMouseHook != IntPtr.Zero}");
+            // 2.90 LL钩子在ATAS收到WM_MOUSEMOVE之前执行,ATAS随后WM_SETCURSOR
+            // 把光标重置为十字,钩子内SetCursor被覆盖(Qian反馈手型没加)。
+            // 改12ms定时器持续覆盖:ATAS只在移动时重置,定时器在其后赢回。
+            _mnqCursorTimer?.Dispose();
+            _mnqCursorTimer = new System.Threading.Timer(_ =>
+            {
+                try { MnqSubclassWindowUnderCursor(); if (MnqCursorOverHit()) SetCursor(LoadCursor(IntPtr.Zero, 32649)); } catch { }
+            }, null, 0, 30);
         }
         catch (Exception ex) { MnqPanelLog($"MOUSE_HOOK_FAIL {ex.GetType().Name}: {ex.Message}"); }
     }
@@ -651,6 +726,9 @@ public sealed partial class OpeningPullbackFailureStrategy
     {
         try { if (_mnqMouseHook != IntPtr.Zero) UnhookWindowsHookEx(_mnqMouseHook); } catch { }
         _mnqMouseHook = IntPtr.Zero;
+        try { _mnqCursorTimer?.Dispose(); } catch { }
+        _mnqCursorTimer = null;
+        try { lock (_mnqPanelLock) { foreach (var kv in _mnqOrigWndProcs) SetWindowLongPtr(kv.Key, -4, kv.Value); _mnqOrigWndProcs.Clear(); } } catch { }
     }
 
     private IntPtr MnqPanelMouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -663,6 +741,10 @@ public sealed partial class OpeningPullbackFailureStrategy
                 var data = System.Runtime.InteropServices.Marshal.PtrToStructure<MnqMsllHookStruct>(lParam);
                 if (msg == 0x0201) // WM_LBUTTONDOWN
                 {
+                    if (_mnqDragTarget == 0 && _mnqCreateDragKind == 0
+                        && _mnqPendingLimitBuy is null && !MnqPanelCursorOverPanel()
+                        && MnqPanelHandleLinePress(data.Y))
+                        return (IntPtr)1;
                     if (_mnqDragTarget == 0 && _mnqPanelCachedPosition != 0m
                         && _mnqPendingLimitBuy is null && _mnqPanelProtectionSubmitted
                         && !MnqPanelCursorOverPanel())
@@ -683,6 +765,14 @@ public sealed partial class OpeningPullbackFailureStrategy
                 else if (msg == 0x0200) // WM_MOUSEMOVE
                 {
                     if (_mnqDragTarget != 0) MnqPanelDragMove(data.Y);
+                    else if (_mnqCreateDragKind != 0) MnqPanelCreateDragMove(data.Y);
+                    // 2.89 悬停X/SL/TP按钮或SL/TP线显示手型
+                    try {
+                        bool over;
+                        lock (_mnqPanelLock) over = _mnqHitRects.Any(h => _mnqCachedMouseX >= h.X-2 && _mnqCachedMouseX <= h.X+h.W+2 && _mnqCachedMouseY >= h.Y-2 && _mnqCachedMouseY <= h.Y+h.H+2);
+                        if (over || _mnqDragHover != 0 || _mnqDragTarget != 0 || _mnqCreateDragKind != 0)
+                            SetCursor(LoadCursor(IntPtr.Zero, 32649)); // IDC_HAND
+                    } catch { }
                 }
                 else if (msg == 0x0202) // WM_LBUTTONUP
                 {
@@ -691,11 +781,223 @@ public sealed partial class OpeningPullbackFailureStrategy
                         MnqPanelDragEnd();
                         return (IntPtr)1;
                     }
+                    if (_mnqCreateDragKind != 0)
+                    {
+                        MnqPanelCreateDragEnd();
+                        return (IntPtr)1;
+                    }
                 }
             }
         }
         catch { }
         return CallNextHookEx(_mnqMouseHook, nCode, wParam, lParam);
+    }
+
+
+    // 2.82 线上按下处理：X区(右端32px)点击执行取消/平仓；单子线按下开始拖出SL/TP。
+    // 返回true表示吞掉按下（防图表平移）。命中按价格像素距≤14。
+    private bool MnqPanelHandleLinePress(int screenY)
+    {
+        try
+        {
+            var mousePrice = 0m;
+            try { mousePrice = MouseLocationInfo?.PriceBelowMouse ?? 0m; } catch { }
+            if (mousePrice <= 0m) mousePrice = _mnqCachedMousePrice;
+            if (mousePrice <= 0m || ChartInfo is null) return false;
+            double Dist(decimal price) => price > 0m
+                ? Math.Abs(ChartInfo.GetYByPrice(price, false) - ChartInfo.GetYByPrice(mousePrice, false))
+                : double.MaxValue;
+            bool Near(decimal price) => Dist(price) <= 16.0; // X区防误触
+            bool NearDrag(decimal price) => Dist(price) <= 24.0; // 2.84 拖线容差加大
+            var pos = _mnqPanelCachedPosition;
+            List<(bool Buy, int Lots, decimal Price, bool IsStop)> working;
+            List<MnqWorkingPlan> plans;
+            decimal sl, tp, entryAvg;
+            lock (_mnqPanelLock)
+            {
+                working = _mnqWorkingLimits.ToList();
+                plans = _mnqWorkingPlans.ToList();
+                sl = _mnqLocalSlPrice; tp = _mnqLocalTpPrice; entryAvg = _mnqPanelEntryAvgPrice;
+            }
+            // 2.84 按绘图登记的矩形命中(贴价格轴左侧原生位置)
+            List<MnqHitRect> hits;
+            lock (_mnqPanelLock) hits = _mnqHitRects.ToList();
+            var hit = hits.LastOrDefault(h => _mnqCachedMouseX >= h.X - 2 && _mnqCachedMouseX <= h.X + h.W + 2
+                && _mnqCachedMouseY >= h.Y - 2 && _mnqCachedMouseY <= h.Y + h.H + 2);
+            if (hit is not null)
+            {
+                if ((hit.Kind == "btnSl" || hit.Kind == "btnTp") && pos != 0m)
+                {
+                    _mnqCreateDragKind = 2; _mnqCreateDragPlan = null;
+                    _mnqCreateDragEntry = entryAvg; _mnqCreateDragDir = pos > 0 ? 1 : -1;
+                    lock (_mnqPanelLock) { _mnqCreateDragOrigSl = _mnqLocalSlPrice; _mnqCreateDragOrigTp = _mnqLocalTpPrice; }
+                    MnqPanelDragBeginCreate(screenY, entryAvg);
+                    _mnqCreateDragSide = hit.Kind == "btnSl" ? 1 : 2;
+                    MnqPanelLog($"CREATE_DRAG_START nativeBtn side={_mnqCreateDragSide} entry={entryAvg}");
+                    return true;
+                }
+                if (hit.Kind == "sl" && pos != 0m && _mnqPanelProtectionSubmitted) { _ = MnqPanelCancelProtectionSideAsync(true); return true; }
+                if (hit.Kind == "tp" && pos != 0m && _mnqPanelProtectionSubmitted) { _ = MnqPanelCancelProtectionSideAsync(false); return true; }
+                if (hit.Kind == "planSl" && hit.Plan is not null) { lock (_mnqPanelLock) hit.Plan.Sl = 0m; MnqPanelLog($"X_PLAN_SL entry={hit.Plan.Price}"); MnqPanelSetStatus("计划SL已取消，回到挂单线（从挂单线拖出可重设）"); return true; }
+                if (hit.Kind == "planTp" && hit.Plan is not null) { lock (_mnqPanelLock) hit.Plan.Tp = 0m; MnqPanelLog($"X_PLAN_TP entry={hit.Plan.Price}"); MnqPanelSetStatus("计划TP已取消，回到挂单线（从挂单线拖出可重设）"); return true; }
+                if (hit.Kind == "pos" && pos != 0m) { MnqPanelLog("X_POSITION_CLOSE"); _ = MnqPanelCloseAsync(); return true; }
+                if (hit.Kind == "working") { _ = MnqPanelCancelOneWorkingAsync(hit.Buy, hit.Price, hit.IsStop); return true; }
+                return false;
+            }
+            // 非X区：单子线按下拖出SL/TP。2.84 最近线优先(防多线重叠抢错),
+            // 已有SL/TP线更近时交原拖动逻辑;叉掉一侧后该侧价=0不挡持仓线。
+            var dSlTp = Math.Min(Dist(sl), Dist(tp));
+            MnqWorkingPlan? bestPlan = null; var bestDist = double.MaxValue;
+            foreach (var pl in plans)
+                if (NearDrag(pl.Price) && Dist(pl.Price) < bestDist) { bestDist = Dist(pl.Price); bestPlan = pl; }
+            var dPos = pos != 0m ? Dist(entryAvg) : double.MaxValue;
+            if (pos != 0m && _mnqPanelProtectionSubmitted && dSlTp <= 16.0
+                && dSlTp <= Math.Min(bestDist, dPos)) return false;
+            if (bestPlan is not null && bestDist <= dPos)
+            {
+                var pl = bestPlan;
+                _mnqCreateDragKind = 1; _mnqCreateDragPlan = pl;
+                _mnqCreateDragEntry = pl.Price; _mnqCreateDragDir = pl.Buy ? 1 : -1;
+                _mnqCreateDragOrigSl = pl.Sl; _mnqCreateDragOrigTp = pl.Tp;
+                MnqPanelDragBeginCreate(screenY, pl.Price);
+                MnqPanelLog($"CREATE_DRAG_START plan buy={pl.Buy} entry={pl.Price} dist={bestDist:0}");
+                return true;
+            }
+            if (pos != 0m && NearDrag(entryAvg))
+            {
+                _mnqCreateDragKind = 2; _mnqCreateDragPlan = null;
+                _mnqCreateDragEntry = entryAvg; _mnqCreateDragDir = pos > 0 ? 1 : -1;
+                lock (_mnqPanelLock) { _mnqCreateDragOrigSl = _mnqLocalSlPrice; _mnqCreateDragOrigTp = _mnqLocalTpPrice; }
+                MnqPanelDragBeginCreate(screenY, entryAvg);
+                MnqPanelLog($"CREATE_DRAG_START position pos={pos} entry={entryAvg} dist={dPos:0}");
+                return true;
+            }
+        }
+        catch (Exception ex) { MnqPanelLog($"LINE_PRESS_ERROR {ex.GetType().Name}: {ex.Message}"); }
+        return false;
+    }
+
+    private void MnqPanelDragBeginCreate(int startY, decimal entry)
+    {
+        _mnqCreateDragSide = 0;
+        _mnqCreateDragLastY = startY;
+        _mnqDragStartY = startY;
+        _mnqDragStartPrice = entry;
+        _mnqDragPricePerPixel = 0m;
+        try
+        {
+            if (ChartInfo is not null && entry > 10m)
+            {
+                var dy = Math.Abs(ChartInfo.GetYByPrice(entry - 10m, false) - ChartInfo.GetYByPrice(entry, false));
+                if (dy > 0.5) _mnqDragPricePerPixel = 10m / (decimal)dy;
+            }
+        }
+        catch { }
+        MnqPanelSetStatus("拖出SL/TP中：往亏损侧拖=SL，往盈利侧拖=TP，松手确认");
+    }
+
+    private void MnqPanelCreateDragMove(int y)
+    {
+        if (_mnqCreateDragKind == 0 || _mnqDragPricePerPixel <= 0m) return;
+        var price = Math.Round((_mnqDragStartPrice - (y - _mnqDragStartY) * _mnqDragPricePerPixel) / 0.25m) * 0.25m;
+        if (price <= 0m) return;
+        _mnqCreateDragLastY = y;
+        var rel = (price - _mnqCreateDragEntry) * _mnqCreateDragDir;
+        // 2.84 方向锁定:拖出>=1点定侧,之后不因抖动/回穿入场价翻侧,线连续跟随
+        if (_mnqCreateDragSide == 0 && Math.Abs(rel) >= 1m)
+            _mnqCreateDragSide = rel < 0m ? 1 : 2;
+        if (_mnqCreateDragSide == 0) return;
+        lock (_mnqPanelLock)
+        {
+            if (_mnqCreateDragKind == 1 && _mnqCreateDragPlan is { } pl)
+            {
+                if (_mnqCreateDragSide == 1) pl.Sl = price; else pl.Tp = price;
+            }
+            else if (_mnqCreateDragKind == 2)
+            {
+                if (_mnqCreateDragSide == 1) _mnqLocalSlPrice = price; else _mnqLocalTpPrice = price;
+            }
+        }
+    }
+
+    private void MnqPanelCreateDragEnd()
+    {
+        var kind = _mnqCreateDragKind;
+        _mnqCreateDragKind = 0;
+        if (kind == 1 && _mnqCreateDragPlan is { } pl)
+        {
+            // 几乎没拖动=普通点击，恢复原计划
+            if (_mnqCreateDragSide == 0 || Math.Abs(_mnqCreateDragLastY - _mnqDragStartY) < 4)
+            { lock (_mnqPanelLock) { pl.Sl = _mnqCreateDragOrigSl; pl.Tp = _mnqCreateDragOrigTp; } return; }
+            MnqPanelLog($"CREATE_DRAG_END plan entry={pl.Price} sl={pl.Sl} tp={pl.Tp}");
+            MnqPanelSetStatus($"计划SL {pl.Sl:0.00} / TP {pl.Tp:0.00} 已设（成交按此挂保护）");
+        }
+        else if (kind == 2)
+        {
+            decimal newSl, newTp;
+            lock (_mnqPanelLock) { newSl = _mnqLocalSlPrice; newTp = _mnqLocalTpPrice; }
+            if (_mnqCreateDragSide == 0 || Math.Abs(_mnqCreateDragLastY - _mnqDragStartY) < 4)
+            { lock (_mnqPanelLock) { _mnqLocalSlPrice = _mnqCreateDragOrigSl; _mnqLocalTpPrice = _mnqCreateDragOrigTp; } return; }
+            if (newSl != _mnqCreateDragOrigSl) _mnqSlCancelled = false;
+            if (newTp != _mnqCreateDragOrigTp) _mnqTpCancelled = false;
+            MnqPanelLog($"CREATE_DRAG_END position sl={newSl} tp={newTp}");
+            _ = Task.Run(async () =>
+            {
+                await MnqPanelCancelProtectionAsync();
+                await MnqPanelSubmitProtectionAsync(newSl > 0m ? newSl : null, newTp > 0m ? newTp : null);
+            });
+            MnqPanelSetStatus($"SL {newSl:0.00} / TP {newTp:0.00} 重挂中");
+        }
+        _mnqCreateDragPlan = null;
+    }
+
+    // 2.82 撤单笔挂单（X按钮）
+    private async Task MnqPanelCancelOneWorkingAsync(bool buy, decimal price, bool isStop)
+    {
+        MnqPanelSyncActualOrders(_mnqPanelCachedPosition);
+        List<Order> targets;
+        lock (_mnqPanelLock)
+        {
+            targets = _mnqActualWorkingOrders.Where(o =>
+                (o.Direction == OrderDirections.Buy) == buy
+                && (o.Type == OrderTypes.Stop) == isStop
+                && (isStop ? o.TriggerPrice : o.Price) == price
+                && (o.Comment is null || (!o.Comment.Contains("|SL", StringComparison.Ordinal)
+                    && !o.Comment.Contains("|TP", StringComparison.Ordinal)))).ToList();
+            if (targets.Count == 0)
+                targets = _mnqPanelOrders.Where(o =>
+                    (o.Direction == OrderDirections.Buy) == buy && o.Price == price).ToList();
+            foreach (var t in targets) _mnqPanelOrders.Remove(t);
+            _mnqWorkingLimits.RemoveAll(w => w.Buy == buy && w.Price == price && w.IsStop == isStop);
+            _mnqWorkingPlans.RemoveAll(pl => pl.Buy == buy && pl.Price == price);
+            _mnqLocalWorkingLimit = _mnqWorkingLimits.Count > 0;
+        }
+        foreach (var o in targets)
+        {
+            try { await CancelOrderAsync(o); }
+            catch { try { await Connector!.CancelOrderAsync(o); } catch { } }
+        }
+        MnqPanelLog($"X_CANCEL_ONE buy={buy} price={price} stop={isStop} count={targets.Count}");
+        MnqPanelSetStatus(targets.Count > 0 ? $"已撤{(buy ? "买" : "卖")}单 @ {price:0.00}" : "未找到该挂单（可能已成交/已撤）");
+    }
+
+    // 2.82 叉掉一侧保护：撤OCO双腿后只重挂保留侧，避免OCO连带取消
+    private async Task MnqPanelCancelProtectionSideAsync(bool isSl)
+    {
+        decimal keepSl, keepTp;
+        lock (_mnqPanelLock)
+        {
+            if (isSl) { _mnqSlCancelled = true; _mnqLocalSlPrice = 0m; }
+            else { _mnqTpCancelled = true; _mnqLocalTpPrice = 0m; }
+            keepSl = _mnqLocalSlPrice; keepTp = _mnqLocalTpPrice;
+        }
+        MnqPanelLog($"X_PROTECTION_{(isSl ? "SL" : "TP")} keepSl={keepSl} keepTp={keepTp}");
+        await MnqPanelCancelProtectionAsync();
+        if (keepSl > 0m || keepTp > 0m)
+            await MnqPanelSubmitProtectionAsync(keepSl > 0m ? keepSl : null, keepTp > 0m ? keepTp : null);
+        MnqPanelSetStatus(isSl
+            ? "SL已取消，回到持仓线（从持仓线往亏损侧拖可重设）"
+            : "TP已取消，回到持仓线（从持仓线往盈利侧拖可重设）");
     }
 
     private bool MnqPanelCursorOverPanel()
@@ -802,6 +1104,7 @@ public sealed partial class OpeningPullbackFailureStrategy
                 _mnqPanelEntryFilledQty = 0m;
                 _mnqPanelEntryDirection = 0;
                 _mnqPanelProtectionSubmitted = false;
+                _mnqSlCancelled = false; _mnqTpCancelled = false;
                 // 2.71 平仓不清入场单跟踪：残留限价挂单仍在场，清了就撤不掉也看不到
                 if (_mnqPanelSlOrder is not null) _mnqPanelOrders.Remove(_mnqPanelSlOrder);
                 if (_mnqPanelTpOrder is not null) _mnqPanelOrders.Remove(_mnqPanelTpOrder);
@@ -854,6 +1157,11 @@ public sealed partial class OpeningPullbackFailureStrategy
                         Math.Max(1, (int)Math.Round(qty)), price, o.Type == OrderTypes.Stop));
                 }
                 _mnqLocalWorkingLimit = _mnqWorkingLimits.Count > 0;
+                // 2.81 计划线随实际入场挂单存续：单消失（成交/撤单）即摘计划
+                var entryKeys = drawable.Where(o => o.Type != OrderTypes.Stop
+                    && (o.Comment is null || !o.Comment.Contains("|TP", StringComparison.Ordinal)))
+                    .Select(o => (o.Direction == OrderDirections.Buy, o.Price)).ToList();
+                _mnqWorkingPlans.RemoveAll(pl => !entryKeys.Contains((pl.Buy, pl.Price)));
             }
             var signature = string.Join(";", working.Select(o =>
                 $"{o.Direction}{o.Type}@{(o.Type == OrderTypes.Stop ? o.TriggerPrice : o.Price):0.00}x{(o.Unfilled > 0m ? o.Unfilled : o.QuantityToFill):0}:{o.State}"));
@@ -972,6 +1280,7 @@ public sealed partial class OpeningPullbackFailureStrategy
                 var mouse = MouseLocationInfo;
                 var overPanel = MnqPanelCursorOverPanel();
                 var mousePrice = mouse?.PriceBelowMouse ?? 0m;
+                try { if (mouse is not null) { _mnqCachedMouseX = mouse.LastPosition.X; _mnqCachedMouseY = mouse.LastPosition.Y; } } catch { }
                 var inChart = !overPanel && mouse is not null && !mouse.IsMouseLeave && mousePrice > 0m;
                 _mnqCachedOverPanel = overPanel;
                 _mnqCachedMouseInChart = inChart;
@@ -1107,7 +1416,11 @@ public sealed partial class OpeningPullbackFailureStrategy
                 _mnqLocalSlPrice = refPrice > 0m ? refPrice - dir * stopPoints : 0m;
                 _mnqLocalTpPrice = refPrice > 0m ? refPrice + dir * targetPoints : 0m;
             }
-            if (limitPrice is decimal lp) _mnqWorkingLimits.Add((buy, lots, lp, false));
+            if (limitPrice is decimal lp)
+            {
+                _mnqWorkingLimits.Add((buy, lots, lp, false));
+                _mnqWorkingPlans.Add(new MnqWorkingPlan { Buy = buy, Lots = lots, Price = lp, Sl = lp - dir * stopPoints, Tp = lp + dir * targetPoints });
+            }
             _mnqLocalWorkingLimit = _mnqWorkingLimits.Count > 0;
             _mnqLocalEntryPending = limitPrice is null;
         }
@@ -1134,7 +1447,11 @@ public sealed partial class OpeningPullbackFailureStrategy
         {
             lock (_mnqPanelLock)
             {
-                if (limitPrice is decimal lp2) _mnqWorkingLimits.Remove((buy, lots, lp2, false));
+                if (limitPrice is decimal lp2)
+                {
+                    _mnqWorkingLimits.Remove((buy, lots, lp2, false));
+                    _mnqWorkingPlans.RemoveAll(pl => pl.Buy == buy && pl.Lots == lots && pl.Price == lp2);
+                }
                 _mnqLocalWorkingLimit = _mnqWorkingLimits.Count > 0;
                 _mnqLocalEntryPending = false;
             }
@@ -1148,24 +1465,57 @@ public sealed partial class OpeningPullbackFailureStrategy
         }
     }
 
-    // 2.66 只撤 SL/TP 保护单（拖动改价/加减仓用），不动入场单
-    private async Task MnqPanelCancelProtectionAsync()
+    // 2.89 实际保护单(Connector为准,含重启后未跟踪/重复单):Comment或OCO组标识
+    private List<Order> MnqPanelActualProtectionOrders()
     {
-        Order? sl, tp;
+        try
+        {
+            if (_mnqSecurity is null || Connector is null) return new();
+            var account = LiveAccountScope.FromPortfolio(Portfolio);
+            return Connector.Orders.Where(o => o.Security is not null
+                && string.Equals(o.Security.Code, _mnqSecurity.Code, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(LiveAccountScope.FromPortfolio(o.Portfolio), account, StringComparison.Ordinal)
+                && !IsInactiveOrderState(o.State.ToString()) && o.Type != OrderTypes.Market
+                && ((o.Comment is not null && o.Comment.Contains("MNQ_PANEL", StringComparison.Ordinal)
+                        && (o.Comment.Contains("|SL", StringComparison.Ordinal) || o.Comment.Contains("|TP", StringComparison.Ordinal)))
+                    || (o.OCOGroup is not null && o.OCOGroup.StartsWith("OPF-MNQ-PANEL", StringComparison.Ordinal))))
+                .ToList();
+        } catch { return new(); }
+    }
+
+    // 2.89 撤全部保护(实际∪跟踪)并等其从实际挂单消失才返回剩余数;调用方须持门
+    private async Task<int> MnqPanelCancelProtectionCoreAsync()
+    {
+        var targets = MnqPanelActualProtectionOrders();
         lock (_mnqPanelLock)
         {
-            sl = _mnqPanelSlOrder; tp = _mnqPanelTpOrder;
+            foreach (var o in new[]{_mnqPanelSlOrder,_mnqPanelTpOrder})
+                if (o is not null && !targets.Contains(o)) targets.Add(o);
             _mnqPanelSlOrder = null; _mnqPanelTpOrder = null;
-            if (sl is not null) _mnqPanelOrders.Remove(sl);
-            if (tp is not null) _mnqPanelOrders.Remove(tp);
+            foreach (var o in targets) _mnqPanelOrders.Remove(o);
         }
-        foreach (var o in new[] { sl, tp })
+        foreach (var o in targets)
         {
-            if (o is null) continue;
             try { await CancelOrderAsync(o); }
             catch { try { await Connector!.CancelOrderAsync(o); } catch { } }
         }
-        MnqPanelLog("PROTECTION_CANCELLED");
+        var remaining = MnqPanelActualProtectionOrders();
+        for (var i = 0; i < 20 && remaining.Count > 0; i++)
+        {
+            await Task.Delay(150);
+            remaining = MnqPanelActualProtectionOrders();
+            if (i == 9) foreach (var o in remaining) // 中途再撤一次防撤单丢失
+            { try { await CancelOrderAsync(o); } catch { try { await Connector!.CancelOrderAsync(o); } catch { } } }
+        }
+        MnqPanelLog($"PROTECTION_CANCELLED targets={targets.Count} remaining={remaining.Count}");
+        return remaining.Count;
+    }
+
+    private async Task MnqPanelCancelProtectionAsync()
+    {
+        await _mnqProtectionGate.WaitAsync();
+        try { await MnqPanelCancelProtectionCoreAsync(); }
+        finally { _mnqProtectionGate.Release(); }
     }
 
     private async Task MnqPanelCancelAsync()
@@ -1179,6 +1529,7 @@ public sealed partial class OpeningPullbackFailureStrategy
             working = _mnqPanelOrders.Concat(_mnqActualWorkingOrders).Distinct().ToList();
             _mnqPanelOrders.Clear();
             _mnqWorkingLimits.Clear();
+            _mnqWorkingPlans.Clear();
             _mnqLocalWorkingLimit = false;
             if (_mnqPanelCachedPosition == 0m)
             {
@@ -1280,6 +1631,27 @@ public sealed partial class OpeningPullbackFailureStrategy
 
     private async Task MnqPanelSubmitProtectionAsync(decimal? slOverride = null, decimal? tpOverride = null)
     {
+        // 2.89 串行+挂前清旧:任何路径(拖动/X/加减仓)都先撤实际保护并等消失,
+        // 旧单未消失则不挂新单,杜绝重复SELL LMT/STP
+        await _mnqProtectionGate.WaitAsync();
+        try
+        {
+            if (MnqPanelPositionVolume() == 0m && _mnqPanelCachedPosition == 0m && _mnqPanelEntryFilledQty == 0m)
+            { MnqPanelLog("PROTECTION_SKIP flat"); return; }
+            var remaining = await MnqPanelCancelProtectionCoreAsync();
+            if (remaining > 0)
+            {
+                MnqPanelLog($"PROTECTION_ABORT oldRemaining={remaining}");
+                MnqPanelSetStatus("旧保护单未撤净，已暂停重挂防重复，请手动核查挂单");
+                return;
+            }
+            await MnqPanelSubmitProtectionCoreAsync(slOverride, tpOverride);
+        }
+        finally { _mnqProtectionGate.Release(); }
+    }
+
+    private async Task MnqPanelSubmitProtectionCoreAsync(decimal? slOverride = null, decimal? tpOverride = null)
+    {
         try
         {
             // 2.69 保护单数量/方向跟随实际总仓位（多单/反手后本地累计量不可靠）
@@ -1293,8 +1665,16 @@ public sealed partial class OpeningPullbackFailureStrategy
             // 2.78 读最新预设（限价挂单期间改预设，成交时按最新挂）
             var stopPoints = (decimal)_mnqPresetSlPoints;
             var targetPoints = (decimal)_mnqPresetTpPoints;
-            var stop = slOverride ?? entry - dir * stopPoints;
-            var target = tpOverride ?? entry + dir * targetPoints;
+            // 2.82 计划线优先（拖改过的计划SL/TP），其次预设；被叉掉的一侧不重挂
+            MnqWorkingPlan? plan = null;
+            lock (_mnqPanelLock)
+                plan = _mnqWorkingPlans.FirstOrDefault(pl => (pl.Buy ? 1 : -1) == dir && (pl.Sl > 0m || pl.Tp > 0m));
+            var stop = slOverride ?? (plan is { Sl: > 0m } ? plan.Sl : entry - dir * stopPoints);
+            var target = tpOverride ?? (plan is { Tp: > 0m } ? plan.Tp : entry + dir * targetPoints);
+            if (slOverride is null && _mnqSlCancelled) stop = 0m;
+            if (tpOverride is null && _mnqTpCancelled) target = 0m;
+            if (plan is not null && slOverride is null && plan.Sl <= 0m) stop = 0m;
+            if (plan is not null && tpOverride is null && plan.Tp <= 0m) target = 0m;
             lock (_mnqPanelLock)
             {
                 _mnqLocalSlPrice = stop;
@@ -1318,13 +1698,13 @@ public sealed partial class OpeningPullbackFailureStrategy
             };
             lock (_mnqPanelLock)
             {
-                _mnqPanelSlOrder = sl;
-                _mnqPanelTpOrder = tp;
-                _mnqPanelOrders.Add(sl);
-                _mnqPanelOrders.Add(tp);
+                _mnqPanelSlOrder = stop > 0m ? sl : null;
+                _mnqPanelTpOrder = target > 0m ? tp : null;
+                if (stop > 0m) _mnqPanelOrders.Add(sl);
+                if (target > 0m) _mnqPanelOrders.Add(tp);
             }
-            await OpenOrderAsync(sl);
-            await OpenOrderAsync(tp);
+            if (stop > 0m) await OpenOrderAsync(sl);
+            if (target > 0m) await OpenOrderAsync(tp);
             MnqPanelSetStatus($"成交 @ {entry:0.00}，SL {stop:0.00} / TP {target:0.00} 已挂");
             MnqPanelLog($"PROTECTION entry={entry} qty={qty} sl={stop} tp={target} presetSl={_mnqPresetSlPoints} presetTp={_mnqPresetTpPoints} oco={oco}");
         }
@@ -1399,6 +1779,7 @@ public sealed partial class OpeningPullbackFailureStrategy
             var green = System.Drawing.Color.FromArgb(255, 40, 220, 120);
             var red = System.Drawing.Color.FromArgb(255, 255, 70, 70);
             var drawn = new List<string>();
+            lock (_mnqPanelLock) _mnqHitRects.Clear(); // 2.84 每帧重登记
             // 待挂预览线跟随鼠标价（2.63 只读缓存字段；点击定价后实线冻结）
             if (_mnqPendingLimitBuy is bool pendingBuy)
             {
@@ -1422,7 +1803,7 @@ public sealed partial class OpeningPullbackFailureStrategy
             foreach (var w in workingList)
             {
                 DrawMnqLine(context, w.Price, w.IsStop ? System.Drawing.Color.FromArgb(255, 255, 140, 0) : w.Buy ? green : red, 2, w.IsStop,
-                    $"MNQ{(w.IsStop ? "止损" : "限价")}{(w.Buy ? "买" : "卖")} {w.Lots}手 @ {w.Price:0.00}");
+                    $"MNQ{(w.IsStop ? "止损" : "限价")}{(w.Buy ? "买" : "卖")} {w.Lots}手 @ {w.Price:0.00}", showX: true, xKind: "working", xBuy: w.Buy, xLots: w.Lots, xIsStop: w.IsStop);
                 drawn.Add($"workingLimit:{(w.Buy ? "B" : "S")}{w.Lots}@{w.Price:0.00}{(w.IsStop ? ":stop" : "")}");
             }
             if (workingList.Count == 0 && workingLimit && entryPrice > 0m)
@@ -1457,32 +1838,42 @@ public sealed partial class OpeningPullbackFailureStrategy
                     var pnlColor = pnlText.Length == 0
                         ? System.Drawing.Color.FromArgb(255, 255, 215, 0)
                         : pnlUsd >= 0m ? green : red;
+                    // 2.84 原生布局:左端一排 [X][手数][盈亏$][SL][TP],入场价标签仍在右
                     DrawMnqLine(context, linePrice, pnlColor, 2, false,
-                        entryAvg > 0m
-                            ? $"MNQ{(pos > 0 ? "多" : "空")} {Math.Abs(pos):0}手 @ {entryAvg:0.00}{pnlText}"
-                            : $"MNQ{(pos > 0 ? "多" : "空")} {Math.Abs(pos):0}手 (入场价未知)");
+                        entryAvg > 0m ? $"MNQ{(pos > 0 ? "多" : "空")} @ {entryAvg:0.00}" : "MNQ (入场价未知)",
+                        showX: false);
+                    DrawMnqNativeRow(context, linePrice, pos, pnlUsd, pnlColor, !(protection && slPrice > 0m), !(protection && tpPrice > 0m));
                     drawn.Add($"position:{pos}:{linePrice:0.00}");
                 }
             }
-            // SL/TP 线（本地价格；挂单中显示为计划，持仓中为已挂保护）
-            if (slPrice > 0m && (pos != 0m || workingLimit || entryPending))
+            // 2.81 每笔挂单各自计划SL/TP逐条画
+            List<MnqWorkingPlan> planList;
+            lock (_mnqPanelLock) { planList = _mnqWorkingPlans.ToList(); }
+            foreach (var pl in planList)
             {
-                var slHot = _mnqDragTarget == 1 || _mnqDragHover == 1;
-                DrawMnqLine(context, slPrice, System.Drawing.Color.FromArgb(255, 255, 140, 0), slHot ? 5 : 2, !slHot,
+                var tag = $"{(pl.Buy ? "买" : "卖")}{pl.Lots}手";
+                if (pl.Sl > 0m) DrawMnqLine(context, pl.Sl, System.Drawing.Color.FromArgb(255, 255, 140, 0), 2, true, $"计划SL({tag}) @ {pl.Sl:0.00}", showX: true, xKind: "planSl", xPlan: pl);
+                if (pl.Tp > 0m) DrawMnqLine(context, pl.Tp, green, 2, true, $"计划TP({tag}) @ {pl.Tp:0.00}", showX: true, xKind: "planTp", xPlan: pl);
+                drawn.Add($"plan:{tag}@{pl.Price:0.00}:sl{pl.Sl:0.00}:tp{pl.Tp:0.00}");
+            }
+            // SL/TP 线（持仓保护单组；空仓已有逐笔计划时不重复画单组）
+            if (slPrice > 0m && (pos != 0m || entryPending || (workingLimit && planList.Count == 0)))
+            {
+                // 2.88 无选中状态:标签恒定,避免变宽影响点叉
+                DrawMnqLine(context, slPrice, System.Drawing.Color.FromArgb(255, 255, 140, 0), 2, true,
                     (pos != 0m && protection ? $"SL @ {slPrice:0.00}" : $"计划SL @ {slPrice:0.00}")
-                    + (_mnqDragTarget == 1 ? " 拖动中松手提交" : _mnqDragHover == 1 ? " 按住可拖" : "")
                     + (entryAvg > 0m && entryDir != 0
-                        ? $" (${(slPrice - entryAvg) * entryDir * 2m * Math.Max(1m, Math.Abs(pos)):+0.00;-0.00})" : ""));
+                        ? $" (${(slPrice - entryAvg) * entryDir * 2m * Math.Max(1m, Math.Abs(pos)):+0.00;-0.00})" : "")
+                    , showX: pos != 0m && protection, xKind: "sl");
                 drawn.Add($"sl:{slPrice:0.00}");
             }
-            if (tpPrice > 0m && (pos != 0m || workingLimit || entryPending))
+            if (tpPrice > 0m && (pos != 0m || entryPending || (workingLimit && planList.Count == 0)))
             {
-                var tpHot = _mnqDragTarget == 2 || _mnqDragHover == 2;
-                DrawMnqLine(context, tpPrice, green, tpHot ? 5 : 2, !tpHot,
+                DrawMnqLine(context, tpPrice, green, 2, true,
                     (pos != 0m && protection ? $"TP @ {tpPrice:0.00}" : $"计划TP @ {tpPrice:0.00}")
-                    + (_mnqDragTarget == 2 ? " 拖动中松手提交" : _mnqDragHover == 2 ? " 按住可拖" : "")
                     + (entryAvg > 0m && entryDir != 0
-                        ? $" (${(tpPrice - entryAvg) * entryDir * 2m * Math.Max(1m, Math.Abs(pos)):+0.00;-0.00})" : ""));
+                        ? $" (${(tpPrice - entryAvg) * entryDir * 2m * Math.Max(1m, Math.Abs(pos)):+0.00;-0.00})" : "")
+                    , showX: pos != 0m && protection, xKind: "tp");
                 drawn.Add($"tp:{tpPrice:0.00}");
             }
             // 诊断日志：绘制签名变化时记一行（避免逐帧刷日志）
@@ -1504,12 +1895,55 @@ public sealed partial class OpeningPullbackFailureStrategy
         }
     }
 
+    // 2.84 原生行贴价格轴左侧:红框X(平仓) 手数 盈亏$ SL按钮 TP按钮(按住拖出)
+    // 固定宽:X30 手数46 盈亏112 SL46 TP46,间隔2,右端贴plotRight-4
+    private void DrawMnqNativeRow(RenderContext context, decimal price, decimal pos, decimal pnlUsd, System.Drawing.Color pnlColor, bool showSlBtn = true, bool showTpBtn = true)
+    {
+        var y = (int)ChartInfo!.GetYByPrice(price, false);
+        if (y < ChartArea.Top || y > ChartArea.Bottom) return;
+        _mnqCachedPlotLeft = ChartArea.X;
+        var font = new RenderFont("Microsoft YaHei", 12, System.Drawing.FontStyle.Bold);
+        var white = System.Drawing.Color.FromArgb(255, 240, 240, 240);
+        var dark = System.Drawing.Color.FromArgb(235, 24, 28, 36);
+        void Box(int x, int w, string text, System.Drawing.Color bg, System.Drawing.Color fg)
+        {
+            context.FillRectangle(bg, new System.Drawing.Rectangle(x, y - 11, w, 22));
+            context.DrawString(text, font, fg, x + 6, y - 10);
+        }
+        var plotRight = ChartInfo.PriceChartContainer?.Region.Right ?? ChartArea.Right;
+        _mnqCachedPlotRight = plotRight;
+        // 2.87 SL/TP拖出(保护生效)后按钮消失,叉掉后回到持仓行重新出现;整排右端贴轴,宽度随按钮增减
+        var rowW = 192 + (showSlBtn ? 48 : 0) + (showTpBtn ? 48 : 0);
+        var x0 = plotRight - 4 - rowW;
+        // 2.85 原生底色: X粉红, 手数深底, 盈利绿底/亏损红底白字, SL红底 TP绿底
+        Box(x0, 30, "✕", System.Drawing.Color.FromArgb(245, 214, 48, 73), white);
+        Box(x0 + 32, 46, $"{(pos > 0 ? "+" : "-")}{Math.Abs(pos):0}", dark, white);
+        Box(x0 + 80, 112, $"${pnlUsd:+0.00;-0.00;0.00}",
+            pnlUsd >= 0m ? System.Drawing.Color.FromArgb(245, 0, 160, 110) : System.Drawing.Color.FromArgb(245, 205, 45, 55), white);
+        var bx = x0 + 194;
+        int slBtnX = -1, tpBtnX = -1;
+        if (showSlBtn) { slBtnX = bx; Box(bx, 46, "SL", System.Drawing.Color.FromArgb(245, 225, 70, 85), white); bx += 48; }
+        if (showTpBtn) { tpBtnX = bx; Box(bx, 46, "TP", System.Drawing.Color.FromArgb(245, 0, 175, 120), white); bx += 48; }
+        // 2.86 整排边框
+        context.DrawRectangle(new RenderPen(System.Drawing.Color.FromArgb(255, 200, 205, 215), 1),
+            new System.Drawing.Rectangle(x0 - 1, y - 12, rowW + 2, 24));
+        lock (_mnqPanelLock)
+        {
+            _mnqHitRects.Add(new MnqHitRect { Kind = "pos", Price = price, X = x0, Y = y - 11, W = 30, H = 22 });
+            if (slBtnX >= 0) _mnqHitRects.Add(new MnqHitRect { Kind = "btnSl", Price = price, X = slBtnX, Y = y - 11, W = 46, H = 22 });
+            if (tpBtnX >= 0) _mnqHitRects.Add(new MnqHitRect { Kind = "btnTp", Price = price, X = tpBtnX, Y = y - 11, W = 46, H = 22 });
+        }
+    }
+
     private void DrawMnqLine(RenderContext context, decimal price,
-        System.Drawing.Color color, int width, bool dashed, string label)
+        System.Drawing.Color color, int width, bool dashed, string label, bool showX = false,
+        string? xKind = null, bool xBuy = false, int xLots = 0, bool xIsStop = false, MnqWorkingPlan? xPlan = null)
     {
         var y = (int)ChartInfo!.GetYByPrice(price, false);
         if (y < ChartArea.Top || y > ChartArea.Bottom) return;
         var plotRight = ChartInfo.PriceChartContainer?.Region.Right ?? ChartArea.Right;
+        _mnqCachedPlotRight = plotRight;
+        _mnqCachedPlotLeft = ChartArea.X;
         var pen = new RenderPen(color, width);
         if (dashed)
         {
@@ -1524,11 +1958,28 @@ public sealed partial class OpeningPullbackFailureStrategy
         var size = context.MeasureString(label, font);
         int textW = (int)Math.Ceiling((double)size.Width);
         int textH = (int)Math.Ceiling((double)size.Height);
-        int labelX = Math.Max(ChartArea.X + 2, plotRight - textW - 14);
+        // 2.86 X在标签左侧同一行(标签左端),不贴轴右端
+        int labelX = Math.Max(ChartArea.X + 40, plotRight - textW - 14);
         int labelY = Math.Clamp(y - textH - 4, ChartArea.Top + 2,
             Math.Max(ChartArea.Top + 2, ChartArea.Bottom - textH - 6));
-        context.FillRectangle(System.Drawing.Color.FromArgb(210, 8, 10, 16),
+        if (showX)
+        {
+            var xRect = new System.Drawing.Rectangle(labelX - 5 - 28, labelY - 2, 26, textH + 4);
+            context.FillRectangle(System.Drawing.Color.FromArgb(245, 214, 48, 73), xRect);
+            var xFont = new RenderFont("Microsoft YaHei", 13, System.Drawing.FontStyle.Bold);
+            context.DrawString("✕", xFont, System.Drawing.Color.FromArgb(255, 255, 255, 255), xRect.X + 6, labelY - 1);
+            if (xKind is not null)
+                lock (_mnqPanelLock)
+                    _mnqHitRects.Add(new MnqHitRect { Kind = xKind, Price = price, X = xRect.X, Y = xRect.Y, W = xRect.Width, H = xRect.Height, Buy = xBuy, Lots = xLots, IsStop = xIsStop, Plan = xPlan });
+        }
+        // 2.85 SL红底/TP绿底白字(原生),其余深底彩字
+        var labelBg = xKind == "sl" || xKind == "planSl" ? System.Drawing.Color.FromArgb(235, 165, 40, 50)
+            : xKind == "tp" || xKind == "planTp" ? System.Drawing.Color.FromArgb(235, 0, 140, 95)
+            : System.Drawing.Color.FromArgb(210, 8, 10, 16);
+        var labelFg = xKind is "sl" or "tp" or "planSl" or "planTp"
+            ? System.Drawing.Color.FromArgb(255, 255, 255, 255) : color;
+        context.FillRectangle(labelBg,
             new System.Drawing.Rectangle(labelX - 5, labelY - 2, textW + 10, textH + 4));
-        context.DrawString(label, font, color, labelX, labelY);
+        context.DrawString(label, font, labelFg, labelX, labelY);
     }
 }
