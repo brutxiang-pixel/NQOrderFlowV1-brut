@@ -81,7 +81,7 @@ public enum TzLabelDisplayFilter
 
 public sealed partial class OpeningPullbackFailureStrategy
 {
-    private const int TzSchemaVersion = 9; // 2.77：bar_stats 尾部追加吸收过程/关键位三件套分层/假突破三特征 32 列（record-only；表头迁移见 EnsureTzCsvHeaders，旧行缺列读空）
+    private const int TzSchemaVersion = 10; // 2.92 v10尾部追加关键位/发财线/累积区列+rejects日志 // 2.77：bar_stats 尾部追加吸收过程/关键位三件套分层/假突破三特征 32 列（record-only；表头迁移见 EnsureTzCsvHeaders，旧行缺列读空）
     private const int TzMaxBackfillSessions = 10;
     private const int TzBackfillScanBarCap = 10000;
     private const int TzBackfillAtrSeedBars = 20;
@@ -150,7 +150,7 @@ public sealed partial class OpeningPullbackFailureStrategy
         int FormationBar, int? ClosedBar, int RetestCount, string Quadrant, decimal Atr14,
         string Label = "", decimal PocPrice = 0m, bool DrawAsLine = false, string Tooltip = "",
         // 2.42 强度分：星级串 + 档位（1 弱淡化 / 3 强加粗）+ 共振标记。
-        string Stars = "", int StrengthTier = 2, bool Resonance = false);
+        string Stars = "", int StrengthTier = 2, bool Resonance = false, bool RetainedClosed = false);
 
     // ------------------------------------------------------------------ 入口
 
@@ -405,26 +405,46 @@ public sealed partial class OpeningPullbackFailureStrategy
                         Stars: TzZoneStrength.Stars(clusterTier), StrengthTier: clusterTier,
                         Resonance: clusterResonance));
                 }
+                // 2.92 5A失效保留(Qian确认): 本session曾确立后失效/过期/耗尽区
+                // 灰虚线保留至session结束, 现价上下各最近3条(共<=6), 标签失效;
+                // 不进drawnBands故不参与共振/发财线升星。
+                var retainedIds = new HashSet<string>();
+                if (TzShowOnlyImportant && !TzDrawExpired && _tzEngine.LastBarStats is not null)
+                {
+                    var cur = _tzEngine.LastBarStats.Close;
+                    var sess = _tzEngine.LastBarStats.SessionDate;
+                    var closedEst = _tzEngine.Zones.Where(z => !z.TzIsControl
+                        && z.TzSessionDate == sess && z.TzEstablishedTime.HasValue
+                        && z.TzState is TzState.Expired or TzState.Invalidated or TzState.Exhausted).ToList();
+                    foreach (var z in closedEst.Where(z => (z.TzBandLow+z.TzBandHigh)/2m >= cur)
+                                 .OrderBy(z => (z.TzBandLow+z.TzBandHigh)/2m - cur).Take(3))
+                        retainedIds.Add(z.TzZoneId + z.TzSessionDate.Ticks);
+                    foreach (var z in closedEst.Where(z => (z.TzBandLow+z.TzBandHigh)/2m < cur)
+                                 .OrderBy(z => cur - (z.TzBandLow+z.TzBandHigh)/2m).Take(3))
+                        retainedIds.Add(z.TzZoneId + z.TzSessionDate.Ticks);
+                }
                 foreach (var z in _tzEngine.Zones
                     .Where(z => !z.TzIsControl)
                     .Where(z => z.TzState is TzState.Candidate or TzState.Expired
                         or TzState.Invalidated or TzState.Exhausted))
                 {
-                    var resonance = _tzEngine.IsResonant(z);
+                    bool retained = retainedIds.Contains(z.TzZoneId + z.TzSessionDate.Ticks);
+                    var resonance = retained ? false : _tzEngine.IsResonant(z);
                     var tier = TzZoneStrength.Tier(
                         TzZoneStrength.Strength(z.TzVolumeMultiple, resonance, 1));
-                    if (!TzZoneDisplayFilter.ShouldDraw(resonance, tier, z.TzState,
+                    if (!retained && !TzZoneDisplayFilter.ShouldDraw(resonance, tier, z.TzState,
                             z.TzRetestCount, TzShowOnlyImportant, TzDrawExpired))
                         continue;
-                    drawnBands.Add((z.TzBandLow, z.TzBandHigh, z.TzAtr14M5));
+                    if (!retained) drawnBands.Add((z.TzBandLow, z.TzBandHigh, z.TzAtr14M5));
                     items.Add(new TzDrawItem(
                         z.TzZoneId, z.TzKind, z.TzState, z.TzBandLow, z.TzBandHigh, z.TzFormationBar,
                         _tzClosedBarByZone.TryGetValue((z.TzSessionDate, z.TzZoneId), out var closedBar) ? closedBar : null,
                         z.TzRetestCount, z.TzQuadrant, z.TzAtr14M5,
+                        Label: retained ? $"{z.TzZoneId} {z.TzQuadrant} 失效" : "",
                         PocPrice: z.TzPocPrice,
                         DrawAsLine: z.TzBandWidthPoints <= lineWidthThreshold,
                         Stars: TzZoneStrength.Stars(tier), StrengthTier: tier,
-                        Resonance: resonance));
+                        Resonance: resonance, RetainedClosed: retained));
                 }
                 drawnZoneBands = drawnBands;
             }
@@ -920,7 +940,7 @@ public sealed partial class OpeningPullbackFailureStrategy
         if (sessions.Count == 0)
             return;
         var sessionKeys = new HashSet<string>(sessions.Select(TzFmtDate));
-        foreach (var path in new[] { TzZonesCsvPath, TzEventsCsvPath, TzBarStatsCsvPath })
+        foreach (var path in new[] { TzZonesCsvPath, TzEventsCsvPath, TzBarStatsCsvPath, TzRejectsCsvPath })
         {
             try
             {
@@ -963,6 +983,7 @@ public sealed partial class OpeningPullbackFailureStrategy
     private string TzZonesCsvPath => Path.Combine(_tzLogDirectory, $"sig_zones_{TzFileSymbol}.csv");
     private string TzEventsCsvPath => Path.Combine(_tzLogDirectory, $"sig_zone_events_{TzFileSymbol}.csv");
     private string TzBarStatsCsvPath => Path.Combine(_tzLogDirectory, $"bar_stats_{TzFileSymbol}.csv");
+    private string TzRejectsCsvPath => Path.Combine(_tzLogDirectory, $"sig_zone_rejects_{TzFileSymbol}.csv");
 
     private const string TzZonesCsvHeader =
         "TzSchemaVersion,TzRunId,TzLogKind,TzZoneId,TzSessionDate,TzSymbol,TzKind,TzQuadrant,TzBandLow,TzBandHigh," +
@@ -990,7 +1011,11 @@ public sealed partial class OpeningPullbackFailureStrategy
         // 吸收过程 11 列 + 关键位三件套分层 14 列 + 假突破三特征 7 列。
         "AbsorptionProcessOfBar,AbsorptionProcessLag,AbsorptionProcessDirection,AbsorptionAttackVolumeRatioToAbsorption,AbsorptionAttackVolumeRatioPrev,AbsorptionAttackMultiple12,AbsorptionReverseDelta,AbsorptionReverseDeltaRatio,AbsorptionReverseDeltaStreak,AbsorptionReverseDeltaCumRatio,AbsorptionReverseSideMultiple12," +
         "ProfileBars,ProfilePocPrice,ProfileValueAreaHigh,ProfileValueAreaLow,ProfilePocDistanceAtr,ProfilePocLayer,ProfileValueAreaLayer,ProfileVahDistanceAtr,ProfileValDistanceAtr,LowVolumeGapPrice,LowVolumeGapDistanceAtr,LowVolumeGapVolumeShare,LowVolumeGapPocRatio,LowVolumeGapLayer," +
-        "FalseBreakoutFeatureOfBar,FalseBreakoutFeatureLag,FalseBreakoutDeltaReversal,FalseBreakoutReverseBubble,FalseBreakoutReverseSideMultiple12,FalseBreakoutControlFlip,FalseBreakoutFeatureCount";
+        "FalseBreakoutFeatureOfBar,FalseBreakoutFeatureLag,FalseBreakoutDeltaReversal,FalseBreakoutReverseBubble,FalseBreakoutReverseSideMultiple12,FalseBreakoutControlFlip,FalseBreakoutFeatureCount," +
+        "KeyAbovePrice,KeyAboveSource,KeyAboveStars,KeyBelowPrice,KeyBelowSource,KeyBelowStars,FortunePrice,FortuneSource,FortuneStars,FortuneResonant,ResonanceCount,AccumWindowBars,AccumTotMultiple,AccumBandLow,AccumBandHigh,AccumDirection";
+
+    private const string TzRejectsCsvHeader =
+        "TzSchemaVersion,TzRunId,TzLogKind,TzBarTime,TzSessionDate,TzSymbol,TzBar,BandLow,BandHigh,TotalMultiple,StrongMultiple,Reason,CooldownUntilBar,RefZoneId,TzOrigin,TzBackfillFidelity";
 
     // 表头迁移：旧版本文件首行与当前表头不一致时只换首行（新列追加在尾部，
     // 旧行缺列读作空值；TzSessionDate 仍为第 5 列，purge 口径不变）。
@@ -1001,6 +1026,7 @@ public sealed partial class OpeningPullbackFailureStrategy
                      (TzZonesCsvPath, TzZonesCsvHeader),
                      (TzEventsCsvPath, TzEventsCsvHeader),
                      (TzBarStatsCsvPath, TzBarStatsCsvHeader),
+                     (TzRejectsCsvPath, TzRejectsCsvHeader),
                  })
         {
             try
@@ -1137,8 +1163,25 @@ public sealed partial class OpeningPullbackFailureStrategy
             stats.FalseBreakoutReverseBubble,
             stats.FalseBreakoutReverseSideMultiple12,
             stats.FalseBreakoutControlFlip,
-            stats.FalseBreakoutFeatureCount);
+            stats.FalseBreakoutFeatureCount,
+            stats.KeyAbovePrice, stats.KeyAboveSource, stats.KeyAboveStars,
+            stats.KeyBelowPrice, stats.KeyBelowSource, stats.KeyBelowStars,
+            stats.FortunePrice, stats.FortuneSource, stats.FortuneStars,
+            stats.FortuneResonant, stats.ResonanceCount,
+            stats.AccumWindowBars, stats.AccumTotMultiple,
+            stats.AccumBandLow, stats.AccumBandHigh, stats.AccumDirection);
         AppendTzCsv(TzBarStatsCsvPath, TzBarStatsCsvHeader, row + Environment.NewLine);
+        // 2.92 rejects record-only
+        if (_tzEngine is not null && _tzEngine.LastRejects.Count > 0)
+        {
+            var rb = new StringBuilder();
+            foreach (var r in _tzEngine.LastRejects)
+                rb.AppendLine(TzCsvRow(TzSchemaVersion, _tzRunId, "sig_zone_reject",
+                    TzFmtTime(r.Time), TzFmtDate(r.SessionDate), _tzSymbol, r.Bar,
+                    r.BandLow, r.BandHigh, r.TotalMultiple, r.StrongMultiple,
+                    r.Reason, r.CooldownUntilBar, r.RefZoneId, origin, fidelity));
+            AppendTzCsv(TzRejectsCsvPath, TzRejectsCsvHeader, rb.ToString());
+        }
 
         // 收盘确认标签登记绘图（回填与实时同路径；盘中预提示不进此表）。
         // 2.36：吸收须过位置门才登记标签（原始方向已全量进 bar_stats）。
@@ -1350,7 +1393,7 @@ public sealed partial class OpeningPullbackFailureStrategy
         // （TzShowOnlyImportant=false）恢复 2.42 全宽。形成 bar 为历史
         // 索引时 GetXByBar 同样可用，越界钳制到 ChartArea。
         var x1 = Math.Clamp(chart.GetXByBar(item.FormationBar, true), ChartArea.X, ChartArea.Right);
-        var endBar = TzZoneDisplayFilter.DrawEndBar(
+        var endBar = item.RetainedClosed ? null : TzZoneDisplayFilter.DrawEndBar(
             item.State, item.FormationBar, item.ClosedBar, TzShowOnlyImportant);
         var x2 = endBar.HasValue
             ? Math.Clamp(chart.GetXByBar(endBar.Value, true), ChartArea.X, ChartArea.Right)

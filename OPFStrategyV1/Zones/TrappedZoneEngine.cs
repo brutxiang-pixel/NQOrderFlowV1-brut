@@ -307,7 +307,14 @@ public sealed record TzBarStats(
     bool FalseBreakoutReverseBubble,
     decimal FalseBreakoutReverseSideMultiple12,
     bool FalseBreakoutControlFlip,
-    int FalseBreakoutFeatureCount);
+    int FalseBreakoutFeatureCount,
+    // 2.92 schema v10 (Qian确认1-5一版): 关键位/发财线逐根记录 + 多根累积区record-only
+    decimal KeyAbovePrice = 0m, string KeyAboveSource = "", int KeyAboveStars = 0,
+    decimal KeyBelowPrice = 0m, string KeyBelowSource = "", int KeyBelowStars = 0,
+    decimal FortunePrice = 0m, string FortuneSource = "", int FortuneStars = 0,
+    bool FortuneResonant = false, int ResonanceCount = 0,
+    int AccumWindowBars = 0, decimal AccumTotMultiple = 0m,
+    decimal AccumBandLow = 0m, decimal AccumBandHigh = 0m, string AccumDirection = "");
 
 /// <summary>
 /// 吸收盘中预提示的当前评估结果（实时逐笔路径）。Active 为当前是否满足预提示条件
@@ -485,6 +492,12 @@ public sealed record TzZoneEvent(
     int TzBarsToReaction,
     string TzSessionPhase);
 
+/// <summary>2.92 近门槛被拒候选记录(record-only):冷却/近门槛可证伪。</summary>
+public sealed record TzZoneReject(
+    int Bar, DateTime Time, DateTime SessionDate, decimal BandLow, decimal BandHigh,
+    decimal TotalMultiple, decimal StrongMultiple, string Reason,
+    int CooldownUntilBar, string RefZoneId);
+
 /// <summary>
 /// 显著区 V2 引擎。维护逐 bar 量价累积（形成中 bar）、BarStats 历史环
 /// （基准中位数与对照带选位用）与区登记表。阈值按品种参数注入。
@@ -613,6 +626,8 @@ public sealed class TrappedZoneEngine
 
     /// <summary>最近一根已收盘 bar 的统计行（集成层写 bar_stats 用）；尚无收盘 bar 时为空。</summary>
     public TzBarStats? LastBarStats { get; private set; }
+    private readonly List<TzZoneReject> _lastRejects = new();
+    public IReadOnlyList<TzZoneReject> LastRejects => _lastRejects;
 
     /// <summary>迟到逐笔（所属 M5 桶已收盘判定）丢弃计数，防实时/回填口径漂移时静默吞量。</summary>
     public long DroppedLateTrades { get; private set; }
@@ -628,6 +643,7 @@ public sealed class TrappedZoneEngine
         _lastBarSessionDate = null;
         _lastFinalizedBucket = null;
         LastBarStats = null;
+        _lastRejects.Clear();
         DroppedLateTrades = 0;
         _intrabarBucket = null;
         _intrabarFired = false;
@@ -730,6 +746,7 @@ public sealed class TrappedZoneEngine
     public IReadOnlyList<TzZoneEvent> OnBarClose(TzBarInput bar, TzOrigin origin, string fidelity)
     {
         var events = new List<TzZoneEvent>();
+        _lastRejects.Clear();
         DateTime sessionDate = bar.SessionDate.Date;
         RegisterSession(sessionDate);
 
@@ -763,11 +780,92 @@ public sealed class TrappedZoneEngine
                 ProcessCandidateBar(zone, bar, events);
         }
 
+        stats = EnrichKeyAndAccum(bar, sessionDate, stats);
+        LastBarStats = stats;
         _barHistory.Add(stats);
         if (_barHistory.Count > BarHistoryCap)
             _barHistory.RemoveRange(0, _barHistory.Count - BarHistoryCap);
 
         return events;
+    }
+
+
+    // 2.92: 关键位/发财线逐根记录(用此前bar历史的结构位+本根收盘选最近/发财线;
+    // 共振=与已确立/回测区带距离<=0.25ATR) + 多根累积区record-only
+    // (3-5根同session窗口, sum总量/前12中位数>=3.5, 单根max tot<1.9,
+    // POC极差<=0.35ATR, delta方向至少window-1根一致; 只记录不画不登记)。
+    private TzBarStats EnrichKeyAndAccum(TzBarInput bar, DateTime sessionDate, TzBarStats stats)
+    {
+        try
+        {
+            var levels = StructuralLevels;
+            var liveBands = _zones.Where(z => !z.TzIsControl &&
+                z.TzState is TzState.Established or TzState.Retesting)
+                .Select(z => (z.TzBandLow, z.TzBandHigh, z.TzAtr14M5)).ToList();
+            bool Resonant(TzStructuralLevel l) => TzZoneDisplayFilter.IsResonantLevel(l, liveBands);
+            int Stars(TzStructuralLevel l) => TzZoneDisplayFilter.StructuralTier(l, Resonant(l), bar.Atr14);
+            var eligible = TzZoneDisplayFilter.SelectStructuralLevels(levels, bar.Close, bar.Atr14, 2);
+            var above = eligible.Where(l => l.Price >= bar.Close).OrderBy(l => l.Price).FirstOrDefault();
+            var below = eligible.Where(l => l.Price < bar.Close).OrderByDescending(l => l.Price).FirstOrDefault();
+            var fortune = TzFortuneLine.SelectSessionFortune(
+                levels.Select(l => (l, Resonant(l))).ToList(), sessionDate, bar.Close);
+            int resonanceCount = levels.Count(Resonant);
+            // accum
+            int bestWindow = 0; decimal bestMult = 0m, bestLow = 0m, bestHigh = 0m; string bestDir = "";
+            var hist = _barHistory.Where(b => b.SessionDate == sessionDate).ToList();
+            // median total of prior 12 (excluding window approx: use stats baseline via TotalVolume/TotalMultiple)
+            decimal medianTotal = stats.TotalMultiple12 > 0m ? stats.TotalVolume / stats.TotalMultiple12 : 0m;
+            if (medianTotal > 0m && bar.Atr14 > 0m)
+            {
+                for (int w = 3; w <= 5; w++)
+                {
+                    if (hist.Count < w - 1) continue;
+                    var win = hist.Skip(hist.Count - (w - 1)).Concat(new[]{stats}).ToList();
+                    if (win.Any(b => b.TotalMultiple12 >= ZoneCandidateTotalMultipleMin)) continue;
+                    decimal sumMult = win.Sum(b => b.TotalVolume) / medianTotal;
+                    if (sumMult < 3.5m) continue;
+                    var pocs = win.Where(b => b.PocPrice > 0m).Select(b => b.PocPrice).ToList();
+                    if (pocs.Count < w || pocs.Max() - pocs.Min() > 0.35m * bar.Atr14) continue;
+                    int pos = win.Count(b => b.Delta > 0m), neg = win.Count(b => b.Delta < 0m);
+                    if (Math.Max(pos, neg) < w - 1) continue;
+                    if (sumMult > bestMult)
+                    {
+                        bestMult = sumMult; bestWindow = w;
+                        decimal width = BandWidthFor(bar.Atr14);
+                        decimal center = pocs.Average();
+                        bestLow = RoundToTick(center - width / 2m); bestHigh = bestLow + width;
+                        bestDir = pos >= neg ? "Buy" : "Sell";
+                    }
+                }
+            }
+            return stats with
+            {
+                KeyAbovePrice = above?.Price ?? 0m, KeyAboveSource = above?.Source ?? "",
+                KeyAboveStars = above is null ? 0 : Stars(above),
+                KeyBelowPrice = below?.Price ?? 0m, KeyBelowSource = below?.Source ?? "",
+                KeyBelowStars = below is null ? 0 : Stars(below),
+                FortunePrice = fortune?.Level.Price ?? 0m,
+                FortuneSource = fortune?.Level.Source ?? "",
+                FortuneStars = fortune is null ? 0 : Stars(fortune.Value.Level),
+                FortuneResonant = fortune?.Resonant ?? false,
+                ResonanceCount = resonanceCount,
+                AccumWindowBars = bestWindow, AccumTotMultiple = bestMult,
+                AccumBandLow = bestLow, AccumBandHigh = bestHigh, AccumDirection = bestDir,
+            };
+        }
+        catch { return stats; }
+    }
+
+    private void RecordReject(TzBarInput bar, DateTime sessionDate, TzBarStats stats,
+        string reason, int cooldownUntil = 0, string refZone = "")
+    {
+        decimal strong = Math.Max(stats.AskMultiple12, stats.BidMultiple12);
+        if (stats.TotalMultiple12 < 1.5m && strong < 1.2m) return; // 只记近门槛防洪水
+        decimal width = BandWidthFor(bar.Atr14);
+        decimal center = stats.PocPrice > 0m ? stats.PocPrice : bar.Close;
+        decimal low = RoundToTick(center - width / 2m);
+        _lastRejects.Add(new TzZoneReject(bar.Bar, bar.Time, sessionDate, low, low + width,
+            stats.TotalMultiple12, strong, reason, cooldownUntil, refZone));
     }
 
     /// <summary>
@@ -1964,7 +2062,11 @@ public sealed class TrappedZoneEngine
         if (stats.TotalMultiple12 < ZoneCandidateTotalMultipleMin ||
             stats.TotalVolume < _params.NoiseVolumeFloor ||
             stats.PocPrice <= 0m)
+        {
+            RecordReject(bar, sessionDate, stats,
+                stats.TotalVolume < _params.NoiseVolumeFloor ? "floor" : "near_tot");
             return;
+        }
 
         bool askLarge = stats.AskMultiple12 >= _params.VolumeMultiple;
         bool bidLarge = stats.BidMultiple12 >= _params.VolumeMultiple;
@@ -1972,7 +2074,10 @@ public sealed class TrappedZoneEngine
         // ratio dilution); delta multiple kept.
         bool deltaLarge = stats.DeltaMultiple12 >= _params.DeltaMultiple;
         if (!deltaLarge || stats.Delta == 0m)
+        {
+            RecordReject(bar, sessionDate, stats, "near_delta");
             return;
+        }
 
         // 强侧（delta 方向侧）必须放量；仅弱侧放量而 delta 反向的 bar
         // 四象限无定义（基准偏斜产物），不登记。
@@ -1981,7 +2086,10 @@ public sealed class TrappedZoneEngine
         if (stats.Delta > 0m)
         {
             if (!askLarge)
+            {
+                RecordReject(bar, sessionDate, stats, "near_strong");
                 return;
+            }
             quadrant = bidLarge ? "D" : "A";
             strongMultiple = stats.AskMultiple12;
             weakMultiple = stats.BidMultiple12;
@@ -1989,7 +2097,10 @@ public sealed class TrappedZoneEngine
         else
         {
             if (!bidLarge)
+            {
+                RecordReject(bar, sessionDate, stats, "near_strong");
                 return;
+            }
             quadrant = askLarge ? "C" : "B";
             strongMultiple = stats.BidMultiple12;
             weakMultiple = stats.AskMultiple12;
@@ -2000,39 +2111,53 @@ public sealed class TrappedZoneEngine
         decimal high = low + width;
 
         // 2.79 同价带冷却: 12根内已登记真实区带重叠或POC差≤0.5ATR不重复登记。
-        bool sameBandCooling = _zones.Any(z =>
+        var sameBandZone = _zones.FirstOrDefault(z =>
             !z.TzIsControl && bar.Bar - z.TzFormationBar <= ZoneCandidateSameBandCooldownBars &&
             bar.Bar >= z.TzFormationBar &&
             (OverlapRatio(low, high, z.TzBandLow, z.TzBandHigh) > 0m ||
              (bar.Atr14 > 0m && Math.Abs(stats.PocPrice - z.TzPocPrice) <= 0.5m * bar.Atr14)));
-        if (sameBandCooling)
+        if (sameBandZone is not null)
+        {
+            RecordReject(bar, sessionDate, stats, "cooldown",
+                sameBandZone.TzFormationBar + ZoneCandidateSameBandCooldownBars, sameBandZone.TzZoneId);
             return;
+        }
 
         int activeCandidates = _zones.Count(z =>
             z.TzState == TzState.Candidate && !z.TzIsControl && z.TzSessionDate == sessionDate);
         if (activeCandidates >= MaxActiveCandidates)
+        {
+            RecordReject(bar, sessionDate, stats, "active_cap");
             return;
+        }
 
         // 与活跃真实区（候选/已成立/回测中）重叠 >50% 不登记，防同簇连环登记；
         // 已注销区不阻挡，同价位后续新事件可重新登记。
-        bool blocked = _zones.Any(z =>
+        var blockedZone = _zones.FirstOrDefault(z =>
             !z.TzIsControl &&
             z.TzState is TzState.Candidate or TzState.Established or TzState.Retesting &&
             OverlapRatio(low, high, z.TzBandLow, z.TzBandHigh) > CandidateOverlapLimit);
-        if (blocked)
+        if (blockedZone is not null)
+        {
+            RecordReject(bar, sessionDate, stats, "overlap", 0, blockedZone.TzZoneId);
             return;
+        }
 
         // 2.38 登记冷却（Qian 确认 C）：真实区关闭后 24 根 M5 内，与其带重叠
         // >50% 的新候选不登记，压同价位簇连环登记（ES/GC 实证同簇 6–8 区）。
         // 对照带关闭不触发冷却（对照带镜像真实区，非市场事件）。
-        bool coolingDown = _zones.Any(z =>
+        var coolingZone = _zones.FirstOrDefault(z =>
             !z.TzIsControl &&
             z.TzState is TzState.Expired or TzState.Invalidated or TzState.Exhausted &&
             z.ClosedBarIndex.HasValue &&
             bar.Bar - z.ClosedBarIndex.Value <= ClosedZoneCooldownBars &&
             OverlapRatio(low, high, z.TzBandLow, z.TzBandHigh) > CandidateOverlapLimit);
-        if (coolingDown)
+        if (coolingZone is not null)
+        {
+            RecordReject(bar, sessionDate, stats, "cooldown",
+                (coolingZone.ClosedBarIndex ?? bar.Bar) + ClosedZoneCooldownBars, coolingZone.TzZoneId);
             return;
+        }
 
         var zone = new TrappedZone
         {

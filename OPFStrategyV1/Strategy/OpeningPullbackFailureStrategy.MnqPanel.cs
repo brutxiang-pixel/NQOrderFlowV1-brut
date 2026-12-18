@@ -1163,12 +1163,16 @@ public sealed partial class OpeningPullbackFailureStrategy
                     .Select(o => (o.Direction == OrderDirections.Buy, o.Price)).ToList();
                 _mnqWorkingPlans.RemoveAll(pl => !entryKeys.Contains((pl.Buy, pl.Price)));
             }
+            // 2.92: orderId(ExtId)/comment/oco入签名, raw与unique双报区分真重复/枚举双计
+            string OrderKeyOf(Order o) => o.ExtId != 0 ? o.ExtId.ToString()
+                : $"{o.Direction}|{o.Type}|{(o.Type == OrderTypes.Stop ? o.TriggerPrice : o.Price)}|{o.Comment}|{o.OCOGroup}";
             var signature = string.Join(";", working.Select(o =>
-                $"{o.Direction}{o.Type}@{(o.Type == OrderTypes.Stop ? o.TriggerPrice : o.Price):0.00}x{(o.Unfilled > 0m ? o.Unfilled : o.QuantityToFill):0}:{o.State}"));
+                $"{o.Direction}{o.Type}@{(o.Type == OrderTypes.Stop ? o.TriggerPrice : o.Price):0.00}x{(o.Unfilled > 0m ? o.Unfilled : o.QuantityToFill):0}:{o.State}:id={o.ExtId}:c={o.Comment}:oco={o.OCOGroup}"));
             if (signature != _mnqOrdersSyncSignature)
             {
                 _mnqOrdersSyncSignature = signature;
-                MnqPanelLog($"ORDERS_SYNC actual={working.Count} [{signature}] pos={pos}");
+                int unique = working.Select(OrderKeyOf).Distinct().Count();
+                MnqPanelLog($"ORDERS_SYNC actual={working.Count} actual_raw={working.Count} actual_unique={unique} [{signature}] pos={pos}");
             }
         }
         catch (Exception ex)
@@ -1424,7 +1428,17 @@ public sealed partial class OpeningPullbackFailureStrategy
             _mnqLocalWorkingLimit = _mnqWorkingLimits.Count > 0;
             _mnqLocalEntryPending = limitPrice is null;
         }
-        MnqPanelLog($"STATE entry_recorded buy={buy} type={order.Type} refPrice={refPrice} lots={lots} planSl={_mnqLocalSlPrice} planTp={_mnqLocalTpPrice}");
+        // 2.92: 计划SL/TP逐笔按本笔方向重算记录(旧日志用全局值, 第二笔反向沿用第一笔);
+        // 方向断言异常打PLAN_MISMATCH, 只改记录不改实际保护逻辑。
+        var orderPlanSl = refPrice > 0m ? refPrice - dir * stopPoints : 0m;
+        var orderPlanTp = refPrice > 0m ? refPrice + dir * targetPoints : 0m;
+        var orderKey = $"{(buy ? "B" : "S")}|{refPrice:0.00}|{lots}|{DateTime.UtcNow:yyyyMMddHHmmss}";
+        bool planOk = refPrice <= 0m || (buy
+            ? orderPlanSl < refPrice && orderPlanTp > refPrice
+            : orderPlanSl > refPrice && orderPlanTp < refPrice);
+        MnqPanelLog($"STATE entry_recorded order_key={orderKey} buy={buy} type={order.Type} refPrice={refPrice} lots={lots} planSl={orderPlanSl} planTp={orderPlanTp}");
+        if (!planOk)
+            MnqPanelLog($"PLAN_MISMATCH order_key={orderKey} buy={buy} refPrice={refPrice} planSl={orderPlanSl} planTp={orderPlanTp}");
         try
         {
             // 跨品种下单：先 OpenOrderAsync，失败改 Connector.RegisterOrderAsync
